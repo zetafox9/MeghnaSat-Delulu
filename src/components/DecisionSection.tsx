@@ -11,6 +11,10 @@ import {
 } from 'lucide-react';
 import {
   ACTION_PC_THRESHOLD,
+  AVOIDANCE_DV_MAX_CMS,
+  AVOIDANCE_DV_MIN_CMS,
+  AVOIDANCE_DV_STEP_CMS,
+  BurnDirection,
   CONJUNCTION_HOUR,
   DEFAULT_CDM_PC_RAW,
   DEFAULT_DEADLINE_HOUR,
@@ -22,7 +26,9 @@ import {
   DecisionResult,
   ONE_BURN_LIFE_MONTHS,
   clampHour,
+  computeAvoidanceBurn,
   estimateCollisionProbability,
+  findSmallestSafeBurn,
   formatHitsPerTenThousand,
 } from '../lib/orbital';
 
@@ -51,6 +57,14 @@ interface DecisionSectionProps {
   onResetDefaults: () => void;
   onOpenDebrisSim: () => void;
   onOpenTracking: () => void;
+  burnDeltaVCmS: number;
+  burnDirection: BurnDirection;
+  burnHour: number;
+  burnApplied: boolean;
+  onBurnDeltaVChange: (dvCmS: number) => void;
+  onBurnDirectionChange: (dir: BurnDirection) => void;
+  onBurnHourChange: (hour: number) => void;
+  onApplyBurnToSim: () => void;
 }
 
 const CHECK_TONE_CLASS = {
@@ -93,6 +107,14 @@ export function DecisionSection({
   onResetDefaults,
   onOpenDebrisSim,
   onOpenTracking,
+  burnDeltaVCmS,
+  burnDirection,
+  burnHour,
+  burnApplied,
+  onBurnDeltaVChange,
+  onBurnDirectionChange,
+  onBurnHourChange,
+  onApplyBurnToSim,
 }: DecisionSectionProps) {
   const sliderEstimate = estimateCollisionProbability(missDistanceM, sigmaM);
   const hoursRemaining = Math.max(0, CONJUNCTION_HOUR - clampHour(currentHour));
@@ -100,6 +122,33 @@ export function DecisionSection({
   const trimmedPc = pcRaw.trim();
   const parsedPc = trimmedPc === '' ? NaN : Number(trimmedPc);
   const pcIsValid = Number.isFinite(parsedPc) && parsedPc >= 0 && parsedPc <= 1;
+  const pastDeadline = currentHour > deadlineHour;
+  const fuelEmpty = fuelPct <= 0;
+  const plannerDisabledReason = !pcIsValid
+    ? 'Invalid or empty official CDM Pc — enter a value between 0 and 1.'
+    : pastDeadline
+      ? `Past upload deadline (hour ${deadlineHour}) — burn window has closed.`
+      : fuelEmpty
+        ? 'Fuel remaining is 0% — no avoidance burn available.'
+        : null;
+  const plannerDisabled = plannerDisabledReason !== null;
+  const minBurnHour = clampHour(currentHour);
+  const maxBurnHour = Math.max(minBurnHour, clampHour(deadlineHour));
+  const clampedBurnHour = Math.max(minBurnHour, Math.min(maxBurnHour, burnHour));
+  const burnResult = pcIsValid
+    ? computeAvoidanceBurn({
+        missDistanceM,
+        sigmaM,
+        cdmPc: parsedPc,
+        burnHour: clampedBurnHour,
+        deltaVCmS: burnDeltaVCmS,
+        direction: burnDirection,
+      })
+    : null;
+  const alreadySafe = pcIsValid && parsedPc < ACTION_PC_THRESHOLD;
+  const smallestSafe = pcIsValid
+    ? findSmallestSafeBurn(missDistanceM, sigmaM, parsedPc, clampedBurnHour, burnDirection)
+    : null;
 
   const parseSafeHour = (raw: string, fallback: number) => {
     const n = Number(raw);
@@ -525,6 +574,216 @@ export function DecisionSection({
             <strong className="text-[#efe8fa]">Why can these differ?</strong> Official CDMs from the 18th Space Defense Squadron use full 3D elliptical covariance matrices and object geometry, whereas the slider shows a fast 2D circular teaching model.
           </div>
         </div>
+      </div>
+
+      {/* Avoidance Planner */}
+      <div
+        data-ui-panel
+        data-testid="avoidance-planner"
+        className="rounded-2xl border border-[#7a00b8]/60 bg-[var(--panel-solid)] p-5 sm:p-6 space-y-4"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold text-[var(--ink)]">
+              Avoidance Planner
+            </h2>
+            <p className="mt-1 text-xs text-[var(--dim)]">
+              Plan an along-track burn without overwriting the official CDM Pc. One burn costs about {ONE_BURN_LIFE_MONTHS} months of mission life.
+            </p>
+          </div>
+          <span className="rounded-full border border-[#ffd275]/45 bg-[#ffd275]/10 px-3 py-1 text-[11px] font-semibold text-[#ffe3a3]">
+            Simplified · not for real ops
+          </span>
+        </div>
+
+        {plannerDisabledReason && (
+          <div
+            data-testid="planner-disabled-reason"
+            className="rounded-xl border border-[#ff073a]/55 bg-[#ff073a]/12 px-4 py-2.5 text-xs font-medium text-[#ffb3c2]"
+          >
+            {plannerDisabledReason}
+          </div>
+        )}
+
+        {!plannerDisabled && alreadySafe && (
+          <div
+            data-testid="planner-no-burn-needed"
+            className="rounded-xl border border-[#49e3a8]/55 bg-[#49e3a8]/12 px-4 py-2.5 text-xs font-semibold text-[#b4ffdf]"
+          >
+            No burn needed — official CDM Pc ({parsedPc.toExponential(2)}) is already below 10⁻⁴.
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.15fr_1fr]">
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <label className="block space-y-1.5 sm:col-span-2">
+                <span className="flex items-center justify-between text-xs font-medium text-[var(--ink)]">
+                  <span>Delta-v (cm/s)</span>
+                  <span data-testid="planner-dv-display" className="font-mono-num text-[var(--sun)]">
+                    {burnDeltaVCmS.toFixed(2)} cm/s
+                  </span>
+                </span>
+                <input
+                  type="number"
+                  min={AVOIDANCE_DV_MIN_CMS}
+                  max={AVOIDANCE_DV_MAX_CMS}
+                  step={AVOIDANCE_DV_STEP_CMS}
+                  disabled={plannerDisabled}
+                  value={burnDeltaVCmS}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    onBurnDeltaVChange(
+                      Number.isFinite(v)
+                        ? Math.max(AVOIDANCE_DV_MIN_CMS, Math.min(AVOIDANCE_DV_MAX_CMS, v))
+                        : 0
+                    );
+                  }}
+                  data-testid="planner-dv-input"
+                  className="w-full rounded-xl border border-[#7a00b8]/55 bg-[#070518] px-3.5 py-2 font-mono-num text-sm text-[var(--ink)] focus:border-[#ff0055] focus:outline-none disabled:opacity-45 disabled:cursor-not-allowed"
+                />
+                <input
+                  type="range"
+                  min={AVOIDANCE_DV_MIN_CMS}
+                  max={AVOIDANCE_DV_MAX_CMS}
+                  step={AVOIDANCE_DV_STEP_CMS}
+                  disabled={plannerDisabled}
+                  value={burnDeltaVCmS}
+                  onChange={(e) => onBurnDeltaVChange(Number(e.target.value))}
+                  aria-label="Delta-v slider in cm/s"
+                  className="og-range disabled:opacity-45"
+                />
+              </label>
+
+              <div className="space-y-1.5">
+                <span className="block text-xs font-medium text-[var(--ink)]">Direction</span>
+                <div className="flex gap-2">
+                  {(['prograde', 'retrograde'] as const).map((dir) => (
+                    <button
+                      key={dir}
+                      type="button"
+                      disabled={plannerDisabled}
+                      data-testid={`planner-dir-${dir}`}
+                      onClick={() => onBurnDirectionChange(dir)}
+                      className={`flex-1 rounded-xl border px-3 py-2 text-xs font-semibold capitalize transition-colors ${
+                        burnDirection === dir
+                          ? 'border-[#ff0055]/75 bg-[#ff0055]/20 text-white'
+                          : 'border-[#7a00b8]/45 bg-[#070518] text-[#cfc0e0] hover:border-[#ff0055]/60'
+                      } disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer`}
+                    >
+                      {dir}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="block space-y-1.5">
+                <span className="flex items-center justify-between text-xs font-medium text-[var(--ink)]">
+                  <span>Burn hour ({minBurnHour.toFixed(1)}–{maxBurnHour.toFixed(1)})</span>
+                  <span className="font-mono-num text-[var(--sun)]">Hour {clampedBurnHour.toFixed(1)}</span>
+                </span>
+                <input
+                  type="number"
+                  min={minBurnHour}
+                  max={maxBurnHour}
+                  step={0.5}
+                  disabled={plannerDisabled}
+                  value={Number(clampedBurnHour.toFixed(1))}
+                  onChange={(e) => {
+                    const n = Number(e.target.value);
+                    if (Number.isFinite(n)) {
+                      onBurnHourChange(Math.max(minBurnHour, Math.min(maxBurnHour, n)));
+                    }
+                  }}
+                  data-testid="planner-burn-hour-input"
+                  className="w-full rounded-xl border border-[#7a00b8]/55 bg-[#070518] px-3.5 py-2 font-mono-num text-sm text-[var(--ink)] focus:border-[#ff0055] focus:outline-none disabled:opacity-45 disabled:cursor-not-allowed"
+                />
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={plannerDisabled || alreadySafe || smallestSafe === null}
+                onClick={() => {
+                  if (smallestSafe) onBurnDeltaVChange(smallestSafe.deltaVCmS);
+                }}
+                data-testid="planner-find-safe-btn"
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#7a00b8]/65 bg-[#0e0926] px-4 py-2 text-xs font-semibold text-[#e6d5ff] transition-colors hover:border-[#ff0055] hover:text-white disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+              >
+                Find smallest safe burn
+              </button>
+
+              <button
+                type="button"
+                disabled={plannerDisabled}
+                onClick={onApplyBurnToSim}
+                data-testid="planner-simulate-move-btn"
+                className="og-gradient-btn inline-flex items-center gap-1.5 rounded-full border border-white/20 px-4 py-2 text-xs font-semibold text-white disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <Flame className="h-3.5 w-3.5" aria-hidden="true" />
+                Simulate burn in Debris Sim
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-col justify-between rounded-xl border border-[#7a00b8]/40 bg-[#09061a]/95 p-4 space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <p className="text-[11px] text-[var(--dim)]">New miss distance</p>
+                <p
+                  data-testid="planner-new-miss"
+                  className="mt-1 font-mono-num text-lg font-bold text-[var(--ink)]"
+                >
+                  {burnResult ? `${Math.round(burnResult.newMissM)} m` : '—'}
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] text-[var(--dim)]">New Pc (after burn)</p>
+                <p
+                  data-testid="planner-new-pc"
+                  className="mt-1 font-mono-num text-lg font-bold text-[#d2a8ff]"
+                >
+                  {burnResult ? burnResult.newPc.toExponential(2) : '—'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#7a00b8]/30 pt-3">
+              <span
+                data-testid="planner-safety-badge"
+                className={`inline-flex items-center rounded-full border px-3 py-1 text-xs font-semibold ${
+                  !burnResult
+                    ? 'border-white/20 bg-white/5 text-[var(--dim)]'
+                    : burnResult.safe
+                      ? 'border-[#49e3a8]/55 bg-[#49e3a8]/15 text-[#b4ffdf]'
+                      : 'border-[#ff073a]/60 bg-[#ff073a]/15 text-[#ffb3c2]'
+                }`}
+              >
+                {!burnResult ? 'Unavailable' : burnResult.safe ? 'Safe' : 'Not safe'}
+              </span>
+              <span className="text-[11px] text-[var(--dim)]">
+                one burn costs about {ONE_BURN_LIFE_MONTHS} months of mission life
+              </span>
+            </div>
+
+            {burnApplied && (
+              <p
+                data-testid="planner-new-cdm-note"
+                className="rounded-lg border border-[#ffd275]/50 bg-[#ffd275]/10 px-3 py-2 text-[11.5px] font-medium text-[#ffe6ad]"
+              >
+                Request a new CDM to check for new debris
+              </p>
+            )}
+          </div>
+        </div>
+
+        <p
+          data-testid="planner-limitation"
+          className="text-[11px] leading-relaxed text-[var(--dim)]"
+        >
+          Simplified: assumes circular orbit, instant along-track burn, shift perpendicular to the original miss. Not for real operations.
+        </p>
       </div>
     </section>
   );

@@ -20,8 +20,11 @@ export const SIM_SPEED_PRESETS = [0, 0.5, 1, 2, 3] as const;
 
 export const LEO_ORBITAL_SPEED_MAX_KMS = 7.6;
 
+export type DebrisPassMode = 'hit' | 'close' | 'far';
+
 export interface DebrisSimItem {
   id: string;
+  displayName: string;
   label: string;
   hitsSatellite: boolean;
   satHitSec: number | null;
@@ -97,7 +100,7 @@ export function len3(a: Vec3Tuple): number {
  * same orbital law, radius, and period as Live Tracking (shifts to BURN_ORBIT_RADIUS when moved).
  */
 export function getSimSatellitePos(simSec: number, radius = BASE_ORBIT_RADIUS): Vec3Tuple {
-  const clamped = Math.max(0, Math.min(SAT_COLLAPSE_SEC, simSec));
+  const clamped = Math.max(0, Math.min(SIM_TOTAL_DURATION_SEC, simSec));
   const tHours = SIM_SAT_START_HOUR + clamped * SIM_HOURS_PER_SEC;
   return computeOrbitPoint(tHours, SAT_TANGENT, SAT_PERIOD_HOURS, radius);
 }
@@ -106,7 +109,7 @@ export function getSimSatellitePos(simSec: number, radius = BASE_ORBIT_RADIUS): 
  * Computes Meghna-Sat 1's forward look-target point along the same orbit.
  */
 export function getSimSatelliteNextPos(simSec: number, radius = BASE_ORBIT_RADIUS): Vec3Tuple {
-  const clamped = Math.max(0, Math.min(SAT_COLLAPSE_SEC, simSec));
+  const clamped = Math.max(0, Math.min(SIM_TOTAL_DURATION_SEC, simSec));
   const tHours = SIM_SAT_START_HOUR + clamped * SIM_HOURS_PER_SEC + 0.015;
   return computeOrbitPoint(tHours, SAT_TANGENT, SAT_PERIOD_HOURS, radius);
 }
@@ -124,6 +127,7 @@ const SAT_HIT_POS: Vec3Tuple = getSimSatellitePos(SAT_COLLAPSE_SEC);
 
 interface RawFlybySpec {
   id: string;
+  displayName?: string;
   label: string;
   hitsSatellite: boolean;
   satHitSec: number | null;
@@ -149,7 +153,8 @@ interface RawFlybySpec {
 /**
  * 7 incoming orbital debris objects:
  * - ZERO hit Earth (every trajectory stays cleanly above 1.13 R⊕ atmosphere boundary).
- * - ONLY DEB-02 intersects Meghna-Sat 1 directly at t = 5.2 s, destroying the satellite.
+ * - ONLY SL-16 DEB (internal id DEB-02) intersects Meghna-Sat 1 directly at t = 5.2 s in stay-hit mode.
+ * - In all other modes, SL-16 DEB passes smoothly beside the satellite with no touch or bounce.
  * - The remaining 6 fly past Earth and Meghna-Sat 1 into deep space.
  */
 const RAW_DEBRIS_SPECS: RawFlybySpec[] = [
@@ -178,6 +183,7 @@ const RAW_DEBRIS_SPECS: RawFlybySpec[] = [
   },
   {
     id: 'DEB-02',
+    displayName: 'SL-16 DEB',
     label: 'SL-16 bracket fragment',
     hitsSatellite: true,
     satHitSec: SAT_COLLAPSE_SEC,
@@ -327,6 +333,24 @@ function controlPointForMid(start: Vec3Tuple, mid: Vec3Tuple, end: Vec3Tuple): V
   ];
 }
 
+/**
+ * Computes the quadratic Bezier control point so P(u0) === mid exactly on a single smooth curve.
+ */
+function controlPointForU(
+  start: Vec3Tuple,
+  mid: Vec3Tuple,
+  end: Vec3Tuple,
+  u0: number
+): Vec3Tuple {
+  const m = 1 - u0;
+  const denom = 2 * m * u0;
+  return [
+    (mid[0] - m * m * start[0] - u0 * u0 * end[0]) / denom,
+    (mid[1] - m * m * start[1] - u0 * u0 * end[1]) / denom,
+    (mid[2] - m * m * start[2] - u0 * u0 * end[2]) / denom,
+  ];
+}
+
 export const DEBRIS_SIM_ITEMS: DebrisSimItem[] = RAW_DEBRIS_SPECS.map((spec) => {
   const startPos = vecFromLonLat(spec.startLon, spec.startLat, spec.startRadius);
   const midTarget: Vec3Tuple = spec.hitsSatellite
@@ -337,6 +361,7 @@ export const DEBRIS_SIM_ITEMS: DebrisSimItem[] = RAW_DEBRIS_SPECS.map((spec) => 
 
   return {
     id: spec.id,
+    displayName: spec.displayName ?? spec.id,
     label: spec.label,
     hitsSatellite: spec.hitsSatellite,
     satHitSec: spec.satHitSec,
@@ -380,15 +405,44 @@ export function computeDebrisSpeedTelemetry(
   };
 }
 
+const SL16_UP = norm3(SAT_HIT_POS);
+const SL16_PASS_U = SAT_COLLAPSE_SEC / SIM_TOTAL_DURATION_SEC;
+const SL16_ITEM_START = DEBRIS_SIM_ITEMS.find((d) => d.hitsSatellite)!.startPos;
+const SL16_ITEM_EXIT = DEBRIS_SIM_ITEMS.find((d) => d.hitsSatellite)!.exitPos;
+const SL16_CLOSE_CTRL = controlPointForU(
+  SL16_ITEM_START,
+  add3(SAT_HIT_POS, scale3(SL16_UP, 0.22)),
+  SL16_ITEM_EXIT,
+  SL16_PASS_U
+);
+const SL16_FAR_CTRL = controlPointForU(
+  SL16_ITEM_START,
+  add3(SAT_HIT_POS, scale3(SL16_UP, 0.62)),
+  SL16_ITEM_EXIT,
+  SL16_PASS_U
+);
+
 /**
  * Evaluates a debris fragment's exact 3D position at `simSec`:
- * - Non-hitting debris smoothly fly from `startPos` past Earth (`mid` near `u = 0.5`) to `exitPos`.
- * - DEB-02 hits Meghna-Sat 1 precisely at `t = SAT_COLLAPSE_SEC`, then deflects outward away from Earth.
+ * - Non-hitting debris smoothly fly from `startPos` past Earth to `exitPos`.
+ * - SL-16 DEB in `'hit'` mode intersects Meghna-Sat 1 at `t = SAT_COLLAPSE_SEC`, then deflects outward.
+ * - SL-16 DEB in `'close'` or `'far'` mode follows a single smooth curve passing visibly beside the
+ *   satellite with no touch or bounce.
  */
-export function getDebrisPositionAt(item: DebrisSimItem, simSec: number): Vec3Tuple {
+export function getDebrisPositionAt(
+  item: DebrisSimItem,
+  simSec: number,
+  passMode: DebrisPassMode = 'hit'
+): Vec3Tuple {
   const t = Math.max(0, Math.min(SIM_TOTAL_DURATION_SEC, simSec));
 
   if (item.hitsSatellite && item.satHitSec !== null) {
+    if (passMode === 'close') {
+      return quadBezier(item.startPos, SL16_CLOSE_CTRL, item.exitPos, t / SIM_TOTAL_DURATION_SEC);
+    }
+    if (passMode === 'far') {
+      return quadBezier(item.startPos, SL16_FAR_CTRL, item.exitPos, t / SIM_TOTAL_DURATION_SEC);
+    }
     if (t <= item.satHitSec) {
       const u = t / item.satHitSec;
       const mid = scale3(add3(item.startPos, SAT_HIT_POS), 0.5);
@@ -409,11 +463,17 @@ export function getDebrisPositionAt(item: DebrisSimItem, simSec: number): Vec3Tu
   return quadBezier(item.startPos, item.controlPos, item.exitPos, u);
 }
 
-export function evaluateDebrisSnapshot(item: DebrisSimItem, simSec: number): DebrisSimSnapshot {
+export function evaluateDebrisSnapshot(
+  item: DebrisSimItem,
+  simSec: number,
+  passMode: DebrisPassMode = 'hit'
+): DebrisSimSnapshot {
   const t = Math.max(0, simSec);
-  const pos = getDebrisPositionAt(item, t);
+  const pos = getDebrisPositionAt(item, t, passMode);
   const radius = len3(pos);
-  const satHitActive = item.hitsSatellite && item.satHitSec !== null && t >= item.satHitSec;
+  const isHitPath = passMode === 'hit';
+  const satHitActive =
+    isHitPath && item.hitsSatellite && item.satHitSec !== null && t >= item.satHitSec;
   const satHitAge = satHitActive && item.satHitSec !== null ? t - item.satHitSec : -1;
   const passedClosest = t >= item.closestSec;
 

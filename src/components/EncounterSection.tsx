@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { ArrowDown, ChevronDown, ChevronUp, Minus, Plus, RotateCcw } from 'lucide-react';
 import {
-  computeEncounterOverlapState,
+  ACTION_PC_THRESHOLD,
   estimateCollisionProbability,
   formatHitsPerTenThousand,
 } from '../lib/orbital';
@@ -12,6 +12,7 @@ import { AnimatedPanel } from './AnimatedPanel';
 interface EncounterSectionProps {
   missDistanceM: number;
   sigmaM: number;
+  pcRaw: string;
   onMissChange: (value: number) => void;
   onSigmaChange: (value: number) => void;
   radarHour: number;
@@ -27,6 +28,7 @@ interface EncounterSectionProps {
 export function EncounterSection({
   missDistanceM,
   sigmaM,
+  pcRaw,
   onMissChange,
   onSigmaChange,
   radarHour,
@@ -41,7 +43,11 @@ export function EncounterSection({
   const [collapsed, setCollapsed] = useState(false);
   const [showScrollUp, setShowScrollUp] = useState(false);
   const estimate = estimateCollisionProbability(missDistanceM, sigmaM);
-  const overlap = computeEncounterOverlapState(missDistanceM, sigmaM);
+  const trimmedPc = pcRaw.trim();
+  const parsedOfficialPc = trimmedPc === '' ? NaN : Number(trimmedPc);
+  const officialPcValid =
+    Number.isFinite(parsedOfficialPc) && parsedOfficialPc >= 0 && parsedOfficialPc <= 1;
+  const officialPcHigh = officialPcValid && parsedOfficialPc >= ACTION_PC_THRESHOLD;
 
   const scrollToDetails = () => {
     setShowScrollUp(true);
@@ -208,9 +214,37 @@ export function EncounterSection({
                     </label>
                   </div>
 
-                  <div className="mt-3.5 pt-3 border-t border-[var(--line-soft)] space-y-1.5">
-                    <p data-testid="pc-readout" className="text-[11.5px] font-medium leading-[1.55] text-[var(--ink)] font-mono-num">
-                      Estimated Pc: {estimate.pc.toExponential(1)} ·{' '}
+                  <div className="mt-3.5 pt-3 border-t border-[var(--line-soft)] space-y-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="rounded-lg border border-[#7a00b8]/35 bg-[#09061a]/90 p-2.5">
+                        <p className="text-[10px] text-[var(--dim)]">Official CDM Pc</p>
+                        <p
+                          data-testid="analytics-official-pc"
+                          className={`mt-0.5 font-mono-num text-xs font-bold ${
+                            !officialPcValid
+                              ? 'text-[var(--sun)]'
+                              : officialPcHigh
+                                ? 'text-[var(--deb)]'
+                                : 'text-[var(--sat)]'
+                          }`}
+                        >
+                          {officialPcValid ? parsedOfficialPc.toExponential(2) : 'Invalid'}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-[#7a00b8]/35 bg-[#09061a]/90 p-2.5">
+                        <p className="text-[10px] text-[var(--dim)]">Estimate (simplified)</p>
+                        <p
+                          data-testid="pc-readout"
+                          className={`mt-0.5 font-mono-num text-xs font-bold ${
+                            estimate.aboveThreshold ? 'text-[var(--deb)]' : 'text-[var(--sat)]'
+                          }`}
+                        >
+                          {estimate.pc.toExponential(1)}
+                        </p>
+                      </div>
+                    </div>
+                    <p className="text-[10.5px] font-medium leading-[1.45] text-[var(--dim)]">
+                      Simplified estimate:{' '}
                       <span className={estimate.aboveThreshold ? 'text-[var(--deb)]' : 'text-[var(--sat)]'}>
                         {estimate.aboveThreshold ? 'Above 10⁻⁴ threshold' : 'Below 10⁻⁴ threshold'}
                       </span>
@@ -218,20 +252,10 @@ export function EncounterSection({
                     <p data-testid="hits-readout" className="text-[11px] leading-[1.55] text-[var(--dim)] font-mono-num">
                       {formatHitsPerTenThousand(estimate.pc)} identical passes end in a collision.
                     </p>
-                    <p
-                      data-testid="overlap-readout"
-                      className={`text-[10.5px] font-medium leading-[1.5] ${
-                        overlap.uncertaintyExceedsMiss ? 'text-[#ff85a1]' : 'text-[#8ad0ff]'
-                      }`}
-                    >
-                      {overlap.uncertaintyExceedsMiss
-                        ? `Uncertainty > miss distance — invisible shell overlap ${Math.round(overlap.overlapStrength * 100)}% (cores never physically touch).`
-                        : `Uncertainty ≤ miss distance — minimal invisible overlap (${Math.round(overlap.overlapStrength * 100)}%).`}
-                    </p>
                   </div>
 
                   <p className="mt-3 text-[10.5px] leading-[1.6] text-[var(--dim)]">
-                    Illustration only: assumes a circular error and a 10 m combined size. Operations use the official Pc in the Conjunction Data Message (CDM).
+                    Simplified illustration only: assumes a circular error and a 10 m combined size. Operations use the official Pc in the Conjunction Data Message (CDM).
                   </p>
                 </div>
               </AnimatedPanel>

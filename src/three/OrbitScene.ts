@@ -21,6 +21,7 @@ import { createDebrisModel, createEarthAssembly, createSatelliteModel } from './
 import { createDebrisSimAssembly, DebrisSimAssembly } from './debrisSimVisuals';
 import {
   DEBRIS_SIM_ITEMS,
+  DebrisPassMode,
   SAT_COLLAPSE_SEC,
   SIM_TOTAL_DURATION_SEC,
   getDebrisPositionAt,
@@ -62,6 +63,7 @@ export interface SceneState {
   speedCheckMode?: boolean;
   debrisSatRadius?: number;
   debrisAllowImpact?: boolean;
+  debrisPassMode?: DebrisPassMode;
   isPlaying?: boolean;
   sidebarOffsetPx?: number;
 }
@@ -1190,10 +1192,13 @@ export class OrbitSceneController {
     const calm = st.reducedMotion;
     const t = this.simTimeHours;
     const isDebrisSim = st.sectionIndex === 6;
-    const burning = !isDebrisSim && st.burnPreview;
+    const isAnalytics = st.sectionIndex === 1;
+    const showEarthWorld = !isDebrisSim && !isAnalytics;
+    const burning = showEarthWorld && st.burnPreview;
     const satRadius = burning ? BURN_ORBIT_RADIUS : BASE_ORBIT_RADIUS;
     const debrisSatRadius = st.debrisSatRadius ?? BASE_ORBIT_RADIUS;
-    const debrisAllowImpact = st.debrisAllowImpact ?? true;
+    const debrisAllowImpact = st.debrisAllowImpact ?? false;
+    const debrisPassMode: DebrisPassMode = st.debrisPassMode ?? (debrisAllowImpact ? 'hit' : 'close');
 
     // Deep space dark-indigo background matching the global gradient theme
     const targetClear = isDebrisSim ? 0x03030d : 0x040412;
@@ -1202,30 +1207,30 @@ export class OrbitSceneController {
       this.renderer.setClearColor(targetClear, 1);
     }
 
-    // Remove extra distant planets from both 3D Earth views and Debris Simulation
-    this.solarSystem.setPlanetsVisible(st.sectionIndex === 1);
+    // Remove extra distant planets from 3D Earth views, Debris Simulation, and Analytics background
+    this.solarSystem.setPlanetsVisible(false);
 
-    // Toggle isolated Debris Simulation visibility: Earth, Meghna-Sat 1, stars, nebula & debris
+    // Isolate views: hide Earth & orbital world completely on Data & Analytics
+    this.earth.group.visible = !isAnalytics;
     this.debrisSim.group.visible = isDebrisSim;
-    // Only show Data & Analytics encounter & uncertainty model on the Data & Analytics page
-    this.encGroup.visible = st.sectionIndex === 1;
+    this.encGroup.visible = isAnalytics;
     this.stars.visible = true;
     this.nebulaMesh.visible = true;
-    this.solarSystem.group.visible = !isDebrisSim;
-    this.satTrail.visible = !isDebrisSim;
-    this.deb.group.visible = !isDebrisSim;
-    this.debTrail.visible = !isDebrisSim;
-    this.conjunctionWave.visible = !isDebrisSim;
-    this.conjunctionLine.visible = !isDebrisSim;
-    this.earth.markerPulse.visible = !isDebrisSim;
+    this.solarSystem.group.visible = showEarthWorld;
+    this.satTrail.visible = showEarthWorld;
+    this.deb.group.visible = showEarthWorld;
+    this.debTrail.visible = showEarthWorld;
+    this.conjunctionWave.visible = showEarthWorld;
+    this.conjunctionLine.visible = showEarthWorld;
+    this.earth.markerPulse.visible = showEarthWorld;
 
     // Keep Earth fixed to geographic coordinates so hour 26 sits precisely over 90°E 24°N (no wall-clock drift)
     const earthDrift = 0;
-    const cloudExtra = isDebrisSim || calm ? 0 : s * 0.0045;
+    const cloudExtra = isDebrisSim || isAnalytics || calm ? 0 : s * 0.0045;
     this.earth.earthMesh.rotation.y = earthDrift;
     this.earth.cloudMesh.rotation.y = earthDrift + cloudExtra;
     this.earth.setCloudOffset(cloudExtra / (Math.PI * 2));
-    if (!isDebrisSim) {
+    if (showEarthWorld) {
       this.solarSystem.update(s, dt, calm, this.camera.position);
     }
 
@@ -1264,7 +1269,7 @@ export class OrbitSceneController {
     }
 
     const satCollapsed = isDebrisSim && debrisAllowImpact && this.debrisSimSec >= SAT_COLLAPSE_SEC;
-    this.sat.group.visible = !satCollapsed;
+    this.sat.group.visible = !isAnalytics && !satCollapsed;
     this.sat.group.position.copy(_vA);
     this.sat.group.up.copy(_vUp);
     this.sat.group.lookAt(_vNext);
@@ -1328,7 +1333,7 @@ export class OrbitSceneController {
     }
 
     // Closed 360° orbit tubes are stationary great circles; soften satTrail slightly in close Satellite POV
-    this.burnTrail.visible = !isDebrisSim && st.burnPreview;
+    this.burnTrail.visible = showEarthWorld && st.burnPreview;
     (this.satTrail.material as THREE.MeshBasicMaterial).opacity = isSatPov ? 0.32 : 0.9;
 
     if (isDebrisSim) {
@@ -1337,7 +1342,8 @@ export class OrbitSceneController {
         calm,
         this.camera.position,
         Boolean(st.visionaryMode),
-        debrisAllowImpact
+        debrisAllowImpact,
+        debrisPassMode
       );
     }
 
@@ -1639,7 +1645,7 @@ export class OrbitSceneController {
         const h = this.container.clientHeight || this.viewportH;
         for (let i = 0; i < DEBRIS_SIM_ITEMS.length; i++) {
           const item = DEBRIS_SIM_ITEMS[i];
-          const p = getDebrisPositionAt(item, this.debrisSimSec);
+          const p = getDebrisPositionAt(item, this.debrisSimSec, debrisPassMode);
           _vProj.set(p[0], p[1], p[2]);
           _vProj.project(this.camera);
           const inFront = _vProj.z >= -1 && _vProj.z <= 1;

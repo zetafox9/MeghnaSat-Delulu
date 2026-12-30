@@ -30,7 +30,13 @@ const SPEED_OPTIONS = [0.5, 1, 2, 3] as const;
 
 export type SpeedOverlayUpdater = (items: ProjectedDebrisItem[]) => void;
 
-export type DebrisDecisionMode = 'default' | 'move' | 'stay-miss' | 'stay-hit' | 'wait';
+export type DebrisDecisionMode =
+  | 'default'
+  | 'move-safe'
+  | 'move-unsafe'
+  | 'stay-miss'
+  | 'stay-hit'
+  | 'wait';
 
 interface DebrisSimPageProps {
   simSec: number;
@@ -107,6 +113,12 @@ export function DebrisSimPage({
   const lastTextUpdateSec = useRef<Record<string, number>>({});
 
   const allowImpact = decisionMode === 'stay-hit';
+  const passMode =
+    decisionMode === 'stay-hit'
+      ? 'hit'
+      : decisionMode === 'move-safe'
+        ? 'far'
+        : 'close';
   const decisionModeRef = useRef(decisionMode);
   decisionModeRef.current = decisionMode;
 
@@ -151,11 +163,14 @@ export function DebrisSimPage({
             const noteEl = impactNoteRefs.current[entry.id];
             if (noteEl) {
               const mode = decisionModeRef.current;
-              if (mode === 'move') {
-                noteEl.textContent = 'Avoidance burn active — misses satellite';
+              if (mode === 'move-safe') {
+                noteEl.textContent = 'Avoidance burn safe — passes far (not to scale)';
                 noteEl.style.color = '#7ef7c9';
+              } else if (mode === 'move-unsafe') {
+                noteEl.textContent = 'Still at risk — burn not safe (not to scale)';
+                noteEl.style.color = '#ff85a1';
               } else if (mode === 'stay-miss') {
-                noteEl.textContent = 'No collision in this draw (misses)';
+                noteEl.textContent = 'No collision in this draw (smooth pass)';
                 noteEl.style.color = '#7ef7c9';
               } else if (tel.impactOccurred && mode === 'stay-hit') {
                 noteEl.textContent = `Collision (illustrative) @ ${SAT_COLLAPSE_SEC.toFixed(1)}s`;
@@ -189,7 +204,7 @@ export function DebrisSimPage({
   const satHit = allowImpact && simSec >= SAT_COLLAPSE_SEC;
   const passByCount = DEBRIS_SIM_ITEMS.filter((item) => {
     if (item.hitsSatellite) return false;
-    return evaluateDebrisSnapshot(item, simSec).passedClosest;
+    return evaluateDebrisSnapshot(item, simSec, passMode).passedClosest;
   }).length;
   const isComplete = simSec >= SIM_TOTAL_DURATION_SEC - 0.05;
 
@@ -305,7 +320,7 @@ export function DebrisSimPage({
                   }`}
                 />
                 <span className="font-mono-num text-[10.5px] font-semibold tracking-tight">
-                  {item.id}
+                  {item.displayName}
                 </span>
                 <span
                   ref={(el) => {
@@ -333,13 +348,15 @@ export function DebrisSimPage({
                   data-testid="speed-tag-deb02-delta"
                   className="mt-0.5 border-t border-white/10 pt-0.5 font-mono-num text-[9.5px] font-semibold leading-tight text-[#ffd275]"
                 >
-                  {decisionMode === 'move'
-                    ? 'Avoidance burn active — misses satellite'
-                    : decisionMode === 'stay-miss'
-                      ? 'No collision in this draw (misses)'
-                      : initialTel.impactOccurred && allowImpact
-                        ? `Collision (illustrative) @ ${SAT_COLLAPSE_SEC.toFixed(1)}s`
-                        : `Orbital pass ~${initialTel.orbitalSpeedKms.toFixed(2)} km/s · TCA @ ${SAT_COLLAPSE_SEC.toFixed(1)}s`}
+                  {decisionMode === 'move-safe'
+                    ? 'Avoidance burn safe — passes far (not to scale)'
+                    : decisionMode === 'move-unsafe'
+                      ? 'Still at risk — burn not safe (not to scale)'
+                      : decisionMode === 'stay-miss'
+                        ? 'No collision in this draw (smooth pass)'
+                        : initialTel.impactOccurred && allowImpact
+                          ? `Collision (illustrative) @ ${SAT_COLLAPSE_SEC.toFixed(1)}s`
+                          : `Orbital pass ~${initialTel.orbitalSpeedKms.toFixed(2)} km/s · TCA @ ${SAT_COLLAPSE_SEC.toFixed(1)}s`}
                 </div>
               )}
             </div>
@@ -368,7 +385,7 @@ export function DebrisSimPage({
               data-testid="debris-illustration-label"
               className="floating-control-pill inline-flex items-center gap-1.5 rounded-full border border-[#ffd275]/50 px-3 py-1 text-[11px] font-semibold text-[#ffe3a3]"
             >
-              Illustration — sizes, paths &amp; timing exaggerated for clarity
+              Illustration — not to scale · sizes, paths &amp; timing exaggerated for clarity
             </span>
           </div>
 
@@ -460,9 +477,11 @@ export function DebrisSimPage({
               onClick={onDecisionMove}
               data-testid="debris-decision-move"
               className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                decisionMode === 'move'
+                decisionMode === 'move-safe'
                   ? 'border-[#49e3a8]/80 bg-[#49e3a8]/20 text-[#b4ffdf]'
-                  : 'border-[#49e3a8]/45 bg-[#091815]/80 text-[#9dfad3] hover:border-[#49e3a8]'
+                  : decisionMode === 'move-unsafe'
+                    ? 'border-[#ff073a]/70 bg-[#ff073a]/20 text-[#ffb3c2]'
+                    : 'border-[#49e3a8]/45 bg-[#091815]/80 text-[#9dfad3] hover:border-[#49e3a8]'
               }`}
             >
               <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
@@ -544,7 +563,11 @@ export function DebrisSimPage({
                   aria-hidden="true"
                   className="h-2.5 w-2.5 rounded-full bg-[#ff073a] shadow-[0_0_10px_#ff073a]"
                 />
-                {decisionMode === 'move' ? 'Avoided Track' : 'Conjunction Track'}
+                {decisionMode === 'move-safe'
+                  ? 'Avoided Track (not to scale)'
+                  : decisionMode === 'move-unsafe'
+                    ? 'Still at risk (not to scale)'
+                    : 'Conjunction Track'}
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span
@@ -703,7 +726,7 @@ export function DebrisSimPage({
               Connecting decision choices to the 3D scene
             </h2>
             <p className="mt-2.5 text-sm leading-relaxed text-[var(--dim)]">
-              This is an illustrative visualization—orbital speeds stay at realistic Low Earth Orbit levels (at or below 7.6 km/s at 540 km altitude). Choose <strong className="text-[#7ef7c9]">Move</strong> to raise Meghna-Sat 1&apos;s orbit so <strong className="text-[#ff5c7c]">DEB-02</strong> misses (fuel currently {fuelPct.toFixed(0)}%, one burn costs ~{ONE_BURN_LIFE_MONTHS} months of mission life{floodMapping ? `, and may affect the hour ${floodHour} flood-mapping pass` : ''}). Choose <strong className="text-[#ff9bc0]">Stay</strong> to draw an outcome with probability Pc ({pcValid ? parsedPc.toExponential(2) : 'invalid'}), or <strong className="text-[#ff85a1]">Show worst case</strong> to visualize the illustrative collision at t = {SAT_COLLAPSE_SEC.toFixed(1)} s.
+              This is an illustrative visualization (not to scale)—orbital speeds stay at realistic Low Earth Orbit levels (at or below 7.6 km/s at 540 km altitude). Choose <strong className="text-[#7ef7c9]">Move</strong> to simulate the burn planned in Alerts (fuel currently {fuelPct.toFixed(0)}%, one burn costs about {ONE_BURN_LIFE_MONTHS} months of mission life{floodMapping ? `, and may affect the hour ${floodHour} flood-mapping pass` : ''}). Choose <strong className="text-[#ff9bc0]">Stay</strong> to draw an outcome with probability Pc ({pcValid ? parsedPc.toExponential(2) : 'invalid'}), or <strong className="text-[#ff85a1]">Show worst case</strong> to visualize the illustrative collision at t = {SAT_COLLAPSE_SEC.toFixed(1)} s.
             </p>
           </div>
 
@@ -749,27 +772,31 @@ export function DebrisSimPage({
             </thead>
             <tbody>
               {DEBRIS_SIM_ITEMS.map((item) => {
-                const snap = evaluateDebrisSnapshot(item, simSec);
+                const snap = evaluateDebrisSnapshot(item, simSec, passMode);
                 const tel = computeDebrisSpeedTelemetry(item, simSec);
-                const avoided = item.hitsSatellite && (decisionMode === 'move' || decisionMode === 'stay-miss');
+                const avoided =
+                  item.hitsSatellite && (decisionMode === 'move-safe' || decisionMode === 'stay-miss');
+                const stillAtRisk = item.hitsSatellite && decisionMode === 'move-unsafe';
                 const statusLabel =
                   item.hitsSatellite && avoided
-                    ? decisionMode === 'move'
-                      ? 'Avoided (Move)'
+                    ? decisionMode === 'move-safe'
+                      ? 'Safe pass (not to scale)'
                       : 'Missed (Pc draw)'
-                    : snap.satHitActive && allowImpact
-                      ? 'Collision (illustrative)'
-                      : item.hitsSatellite
-                        ? 'Approaching TCA'
-                        : snap.passedClosest
-                          ? 'Passed Safely'
-                          : snap.phase === 'closest'
-                            ? 'Closest Pass'
-                            : 'Approaching';
+                    : stillAtRisk
+                      ? 'Still at risk'
+                      : snap.satHitActive && allowImpact
+                        ? 'Collision (illustrative)'
+                        : item.hitsSatellite
+                          ? 'Approaching TCA'
+                          : snap.passedClosest
+                            ? 'Passed Safely'
+                            : snap.phase === 'closest'
+                              ? 'Closest Pass'
+                              : 'Approaching';
                 const statusTone =
                   item.hitsSatellite && avoided
                     ? 'border-[#49e3a8]/55 bg-[#49e3a8]/12 text-[#b4ffdf]'
-                    : snap.satHitActive && allowImpact
+                    : stillAtRisk || (snap.satHitActive && allowImpact)
                       ? 'border-[#ff073a]/60 bg-[#ff073a]/15 text-[#ff9bb0]'
                       : item.hitsSatellite
                         ? 'border-[#ffd275]/50 bg-[#ffd275]/15 text-[#ffe1a1]'
@@ -781,17 +808,19 @@ export function DebrisSimPage({
                     className="border-b border-[#7a00b8]/18 align-top last:border-b-0"
                   >
                     <td className="py-3 pr-4">
-                      <p className="font-mono-num font-semibold text-[var(--ink)]">{item.id}</p>
+                      <p className="font-mono-num font-semibold text-[var(--ink)]">{item.displayName}</p>
                       <p className="mt-0.5 text-[11px] text-[var(--dim)]">{item.label}</p>
                     </td>
                     <td className="py-3 pr-4">
                       <p className="font-medium text-[#f1eaff]">
                         {item.hitsSatellite
-                          ? avoided
-                            ? decisionMode === 'move'
-                              ? 'Misses raised orbit'
-                              : 'No impact in Pc draw'
-                            : `Closest pass at ${SAT_COLLAPSE_SEC.toFixed(1)} s`
+                          ? decisionMode === 'move-safe'
+                            ? 'Passes far (not to scale)'
+                            : decisionMode === 'move-unsafe'
+                              ? 'Passes close — Still at risk'
+                              : decisionMode === 'stay-miss'
+                                ? 'Smooth pass (no impact)'
+                                : `Closest pass at ${SAT_COLLAPSE_SEC.toFixed(1)} s`
                           : 'Passes safely (misses)'}
                       </p>
                       <p className="mt-0.5 text-[11px] text-[var(--dim)]">{item.missReason}</p>

@@ -14,11 +14,13 @@ import {
   BASE_ORBIT_RADIUS,
   MIN_ENCOUNTER_SEPARATION,
   clampHour,
+  computeAvoidanceBurn,
   computeEffectiveUncertaintyM,
   computeEncounterOverlapState,
   computeOrbitPoint,
   estimateCollisionProbability,
   evaluateDecision,
+  findSmallestSafeBurn,
   formatElapsedClock,
   formatHitsPerTenThousand,
   formatTimelineStatus,
@@ -169,9 +171,11 @@ test('evaluateDecision covers all 5 checks, invalid/empty Pc, post-radar prompt,
     floodHour: 18,
     fuelPct: 18,
     updatedPcConfirmed: true,
+    smallestSafeBurnCmS: 1.03,
   });
   assert.equal(moveFlood.key, 'move');
   assert.ok(moveFlood.reason.includes('Warn the flood mapping team'));
+  assert.ok(moveFlood.reason.includes('1.03 cm/s'));
 
   const exhaustedFuel = evaluateDecision({
     pcRaw: '0.00085',
@@ -309,11 +313,65 @@ test('computeEncounterOverlapState increases invisible overlap when uncertainty 
   );
 });
 
-test('computeEffectiveUncertaintyM returns default 650 m before radar and scales down post-radar', () => {
+test('computeEffectiveUncertaintyM keeps uncertainty unshrunk after radar', () => {
   assert.equal(computeEffectiveUncertaintyM(650, 0, 5), 650);
   assert.equal(computeEffectiveUncertaintyM(650, 4.9, 5), 650);
-  assert.equal(computeEffectiveUncertaintyM(650, 5, 5), 390);
-  assert.equal(computeEffectiveUncertaintyM(650, 12, 5), 390);
+  assert.equal(computeEffectiveUncertaintyM(650, 5, 5), 650);
+  assert.equal(computeEffectiveUncertaintyM(650, 12, 5), 650);
   assert.equal(computeEffectiveUncertaintyM(900, 2, 5), 900);
-  assert.equal(computeEffectiveUncertaintyM(900, 8, 5), 540);
+  assert.equal(computeEffectiveUncertaintyM(900, 8, 5), 900);
+});
+
+test('Avoidance Planner CW math matches specification (miss 420, sigma 650, Pc 0.00085)', () => {
+  const b0 = computeAvoidanceBurn({
+    missDistanceM: 420,
+    sigmaM: 650,
+    cdmPc: 0.00085,
+    burnHour: 14,
+    deltaVCmS: 0,
+    direction: 'prograde',
+  });
+  assert.equal(Math.round(b0.newMissM), 420);
+  assert.equal(b0.safe, false);
+
+  const b05 = computeAvoidanceBurn({
+    missDistanceM: 420,
+    sigmaM: 650,
+    cdmPc: 0.00085,
+    burnHour: 14,
+    deltaVCmS: 0.5,
+    direction: 'prograde',
+  });
+  assert.ok(Math.abs(b05.newMissM - 777) < 2, `expected ~777 m, got ${b05.newMissM}`);
+  assert.equal(b05.safe, false);
+
+  const b2 = computeAvoidanceBurn({
+    missDistanceM: 420,
+    sigmaM: 650,
+    cdmPc: 0.00085,
+    burnHour: 14,
+    deltaVCmS: 2,
+    direction: 'prograde',
+  });
+  assert.ok(Math.abs(b2.newMissM - 2650) < 5, `expected ~2650 m, got ${b2.newMissM}`);
+  assert.equal(b2.safe, true);
+
+  const bRetro = computeAvoidanceBurn({
+    missDistanceM: 420,
+    sigmaM: 650,
+    cdmPc: 0.00085,
+    burnHour: 14,
+    deltaVCmS: 2,
+    direction: 'retrograde',
+  });
+  assert.ok(Math.abs(bRetro.newMissM - b2.newMissM) < 1e-6);
+  assert.equal(Math.sign(bRetro.yM), -Math.sign(b2.yM));
+
+  const safe14 = findSmallestSafeBurn(420, 650, 0.00085, 14, 'prograde');
+  assert.ok(safe14 !== null);
+  assert.ok(Math.abs(safe14.deltaVCmS - 1.03) < 0.02, `expected ~1.03, got ${safe14.deltaVCmS}`);
+
+  const safe5 = findSmallestSafeBurn(420, 650, 0.00085, 5, 'prograde');
+  assert.ok(safe5 !== null);
+  assert.ok(Math.abs(safe5.deltaVCmS - 0.61) < 0.02, `expected ~0.61, got ${safe5.deltaVCmS}`);
 });

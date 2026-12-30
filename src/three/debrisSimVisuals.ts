@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   DEBRIS_SIM_ITEMS,
+  DebrisPassMode,
   DebrisSimItem,
   SAT_COLLAPSE_SEC,
   SIM_TOTAL_DURATION_SEC,
@@ -302,7 +303,8 @@ export interface DebrisSimAssembly {
     calm: boolean,
     camPos: THREE.Vector3,
     visionaryMode?: boolean,
-    allowSatImpact?: boolean
+    allowSatImpact?: boolean,
+    passMode?: DebrisPassMode
   ) => void;
   dispose: () => void;
 }
@@ -347,6 +349,7 @@ export function createDebrisSimAssembly(
   disposables.push(neonGreenMat, neonRedMat);
 
   let appliedVisionary: boolean | null = null;
+  let appliedPassMode: DebrisPassMode | null = null;
 
   const impactOriginArr = getSimSatellitePos(SAT_COLLAPSE_SEC);
   const impactOrigin = new THREE.Vector3(impactOriginArr[0], impactOriginArr[1], impactOriginArr[2]);
@@ -697,9 +700,27 @@ export function createDebrisSimAssembly(
     calm: boolean,
     camPos: THREE.Vector3,
     visionaryMode = false,
-    allowSatImpact = true
+    allowSatImpact = true,
+    passMode: DebrisPassMode = allowSatImpact ? 'hit' : 'close'
   ) => {
     const t = Math.max(0, simSec);
+
+    // Rebuild SL-16 DEB trail geometry only when passMode changes
+    if (appliedPassMode !== passMode) {
+      appliedPassMode = passMode;
+      const sampleCount = 64;
+      for (let i = 0; i < runtimes.length; i++) {
+        const rt = runtimes[i];
+        if (!rt.item.hitsSatellite) continue;
+        const pts: THREE.Vector3[] = [];
+        for (let sIdx = 0; sIdx <= sampleCount; sIdx++) {
+          const sec = (sIdx / sampleCount) * SIM_TOTAL_DURATION_SEC;
+          const p = getDebrisPositionAt(rt.item, sec, passMode);
+          pts.push(new THREE.Vector3(p[0], p[1], p[2]));
+        }
+        rt.trailLine.geometry.setFromPoints(pts);
+      }
+    }
 
     // Only swap mesh materials when Visionary View actually toggles (zero GC/overhead)
     if (appliedVisionary !== visionaryMode) {
@@ -708,7 +729,7 @@ export function createDebrisSimAssembly(
         const rt = runtimes[i];
         rt.trailLine.visible = visionaryMode;
         if (visionaryMode) {
-          // Neon RED for satellite-hitting debris (DEB-02), Neon GREEN for missed/passing debris
+          // Neon RED for satellite-hitting debris (SL-16 DEB), Neon GREEN for missed/passing debris
           const overrideMat = rt.item.hitsSatellite ? neonRedMat : neonGreenMat;
           for (let j = 0; j < rt.meshes.length; j++) {
             rt.meshes[j].mesh.material = overrideMat;
@@ -729,7 +750,7 @@ export function createDebrisSimAssembly(
     // Update all 7 tumbling rocky meteoroids along their orbital paths
     for (let i = 0; i < runtimes.length; i++) {
       const rt = runtimes[i];
-      const snap = evaluateDebrisSnapshot(rt.item, t);
+      const snap = evaluateDebrisSnapshot(rt.item, t, passMode);
       rt.model.group.position.set(snap.pos[0], snap.pos[1], snap.pos[2]);
       if (!calm) {
         rt.model.group.rotation.set(

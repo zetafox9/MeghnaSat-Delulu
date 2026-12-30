@@ -165,18 +165,105 @@ export function computeEncounterOverlapState(
 }
 
 /**
- * Computes effective 1-sigma uncertainty (m). Uses sigmaM (default 650 m) before the
- * radar update arrives and shrinks to 60% once currentHour reaches radarHour.
+ * Returns the 1-sigma uncertainty (m) without any post-radar shrink so Dashboard
+ * always matches Alerts.
  */
 export function computeEffectiveUncertaintyM(
   sigmaM: number,
-  currentHour: number,
-  radarHour: number
+  _currentHour?: number,
+  _radarHour?: number
 ): number {
   const safeSigma = Math.max(1, Number.isFinite(sigmaM) ? sigmaM : DEFAULT_UNCERTAINTY_M);
-  const safeHour = clampHour(currentHour);
-  const safeRadar = clampHour(radarHour);
-  return Math.round(safeHour < safeRadar ? safeSigma : safeSigma * 0.6);
+  return Math.round(safeSigma);
+}
+
+export type BurnDirection = 'prograde' | 'retrograde';
+
+export const AVOIDANCE_DV_MIN_CMS = 0;
+export const AVOIDANCE_DV_MAX_CMS = 10;
+export const AVOIDANCE_DV_STEP_CMS = 0.01;
+
+export interface AvoidanceBurnInput {
+  missDistanceM: number;
+  sigmaM: number;
+  cdmPc: number;
+  burnHour: number;
+  deltaVCmS: number;
+  direction: BurnDirection;
+}
+
+export interface AvoidanceBurnResult {
+  deltaVCmS: number;
+  direction: BurnDirection;
+  burnHour: number;
+  xM: number;
+  yM: number;
+  newMissM: number;
+  newPc: number;
+  safe: boolean;
+  alreadySafe: boolean;
+}
+
+/**
+ * Simplified Clohessy-Wiltshire along-track burn model (SI units).
+ * Assumes circular orbit, instant along-track burn, shift perpendicular to original miss.
+ */
+export function computeAvoidanceBurn(input: AvoidanceBurnInput): AvoidanceBurnResult {
+  const miss = Math.max(0, Number.isFinite(input.missDistanceM) ? input.missDistanceM : 0);
+  const sigma = Math.max(1, Number.isFinite(input.sigmaM) ? input.sigmaM : 1);
+  const cdmPc = Number.isFinite(input.cdmPc) ? Math.max(0, Math.min(1, input.cdmPc)) : 0;
+  const burnHour = clampHour(input.burnHour);
+  const dvCmS = Math.max(
+    AVOIDANCE_DV_MIN_CMS,
+    Math.min(AVOIDANCE_DV_MAX_CMS, Number.isFinite(input.deltaVCmS) ? input.deltaVCmS : 0)
+  );
+  const signedDv = (dvCmS / 100) * (input.direction === 'retrograde' ? -1 : 1);
+  const n = (2 * Math.PI) / (SAT_PERIOD_HOURS * 3600);
+  const t = (CONJUNCTION_HOUR - burnHour) * 3600;
+  const xM = ((2 * signedDv) / n) * (1 - Math.cos(n * t));
+  const yM = (signedDv / n) * (4 * Math.sin(n * t) - 3 * n * t);
+  const newMissM = Math.sqrt(miss * miss + xM * xM + yM * yM);
+  const rawNewPc = cdmPc * Math.exp(-(newMissM * newMissM - miss * miss) / (2 * sigma * sigma));
+  const newPc = Math.max(0, Math.min(1, Number.isFinite(rawNewPc) ? rawNewPc : 0));
+
+  return {
+    deltaVCmS: dvCmS,
+    direction: input.direction,
+    burnHour,
+    xM,
+    yM,
+    newMissM,
+    newPc,
+    safe: newPc < ACTION_PC_THRESHOLD,
+    alreadySafe: cdmPc < ACTION_PC_THRESHOLD,
+  };
+}
+
+/**
+ * Finds the smallest along-track delta-v (cm/s, step 0.01) in [0, 10] that lowers Pc below 1e-4.
+ */
+export function findSmallestSafeBurn(
+  missDistanceM: number,
+  sigmaM: number,
+  cdmPc: number,
+  burnHour: number,
+  direction: BurnDirection = 'prograde'
+): AvoidanceBurnResult | null {
+  if (!Number.isFinite(cdmPc) || cdmPc < 0 || cdmPc > 1) return null;
+  const steps = Math.round(AVOIDANCE_DV_MAX_CMS / AVOIDANCE_DV_STEP_CMS);
+  for (let i = 0; i <= steps; i++) {
+    const dvCmS = Number((i * AVOIDANCE_DV_STEP_CMS).toFixed(2));
+    const result = computeAvoidanceBurn({
+      missDistanceM,
+      sigmaM,
+      cdmPc,
+      burnHour,
+      deltaVCmS: dvCmS,
+      direction,
+    });
+    if (result.safe) return result;
+  }
+  return null;
 }
 
 export type VerdictKey = 'invalid' | 'stay' | 'wait' | 'move' | 'escalate';
@@ -190,6 +277,7 @@ export interface DecisionInput {
   floodHour?: number;
   fuelPct?: number;
   updatedPcConfirmed?: boolean;
+  smallestSafeBurnCmS?: number | null;
 }
 
 export interface DecisionCheck {
@@ -345,10 +433,15 @@ export function evaluateDecision(input: DecisionInput): DecisionResult {
     };
   }
 
+  const burnHint =
+    typeof input.smallestSafeBurnCmS === 'number' && Number.isFinite(input.smallestSafeBurnCmS)
+      ? ` Smallest safe burn: ${input.smallestSafeBurnCmS.toFixed(2)} cm/s.`
+      : '';
+
   return {
     key: 'move',
     verdict: 'Move',
-    reason: `Upload the avoidance burn before hour ${deadline} (~${ONE_BURN_LIFE_MONTHS} months of mission life).${flood ? ` Warn the flood mapping team (hour ${floodHour}).` : ''}`,
+    reason: `Upload the avoidance burn before hour ${deadline} (~${ONE_BURN_LIFE_MONTHS} months of mission life).${burnHint}${flood ? ` Warn the flood mapping team (hour ${floodHour}).` : ''}`,
     checks,
     valid: true,
     needsPostRadarPc,

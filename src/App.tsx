@@ -4,6 +4,7 @@ import {
   ACTION_PC_THRESHOLD,
   BASE_ORBIT_RADIUS,
   BURN_ORBIT_RADIUS,
+  BurnDirection,
   CameraMode,
   CONJUNCTION_HOUR,
   DEFAULT_CDM_PC_RAW,
@@ -18,8 +19,9 @@ import {
   ONE_BURN_LIFE_MONTHS,
   TEAM_INFO,
   clampHour,
-  computeEffectiveUncertaintyM,
+  computeAvoidanceBurn,
   evaluateDecision,
+  findSmallestSafeBurn,
   parseHashRoute,
   routeToHash,
 } from './lib/orbital';
@@ -64,7 +66,7 @@ export default function App() {
   // Shared state across all 7 pages (official CDM-2026-884 defaults)
   const [trackingMode, setTrackingMode] = useState<CameraMode>('orbit');
   const [burnPreview, setBurnPreview] = useState(false);
-  const [isPlaying, setIsPlaying] = useState(true);
+  const [isPlaying, setIsPlaying] = useState(false);
   const [satelliteSpeed, setSatelliteSpeed] = useState(DEFAULT_SATELLITE_SPEED);
   const [timeHours, setTimeHours] = useState(0);
   const [missDistanceM, setMissDistanceM] = useState(DEFAULT_MISS_DISTANCE_M);
@@ -76,6 +78,10 @@ export default function App() {
   const [floodMapping, setFloodMapping] = useState(true);
   const [floodHour, setFloodHour] = useState(DEFAULT_FLOOD_HOUR);
   const [updatedPcConfirmed, setUpdatedPcConfirmed] = useState(false);
+  const [burnDeltaVCmS, setBurnDeltaVCmS] = useState(0);
+  const [burnDirection, setBurnDirection] = useState<BurnDirection>('prograde');
+  const [burnHour, setBurnHour] = useState(DEFAULT_DEADLINE_HOUR);
+  const [burnApplied, setBurnApplied] = useState(false);
 
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [assumptionsCollapsed, setAssumptionsCollapsed] = useState(false);
@@ -102,20 +108,41 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  const decision = useMemo(
-    () =>
-      evaluateDecision({
-        pcRaw,
-        radarHour,
-        deadlineHour,
-        currentHour: timeHours,
-        fuelPct,
-        floodMapping,
-        floodHour,
-        updatedPcConfirmed,
-      }),
-    [pcRaw, radarHour, deadlineHour, timeHours, fuelPct, floodMapping, floodHour, updatedPcConfirmed]
-  );
+  const decision = useMemo(() => {
+    const trimmed = pcRaw.trim();
+    const parsedPc = trimmed === '' ? NaN : Number(trimmed);
+    const minH = clampHour(timeHours);
+    const maxH = Math.max(minH, clampHour(deadlineHour));
+    const effectiveBurnHour = Math.max(minH, Math.min(maxH, burnHour));
+    const smallest =
+      Number.isFinite(parsedPc) && parsedPc >= 0 && parsedPc <= 1
+        ? findSmallestSafeBurn(missDistanceM, sigmaM, parsedPc, effectiveBurnHour, burnDirection)
+        : null;
+    return evaluateDecision({
+      pcRaw,
+      radarHour,
+      deadlineHour,
+      currentHour: timeHours,
+      fuelPct,
+      floodMapping,
+      floodHour,
+      updatedPcConfirmed,
+      smallestSafeBurnCmS: smallest ? smallest.deltaVCmS : null,
+    });
+  }, [
+    pcRaw,
+    radarHour,
+    deadlineHour,
+    timeHours,
+    fuelPct,
+    floodMapping,
+    floodHour,
+    updatedPcConfirmed,
+    missDistanceM,
+    sigmaM,
+    burnHour,
+    burnDirection,
+  ]);
 
   // Active 3D camera mode driven by current page
   const effectiveMode: CameraMode =
@@ -254,8 +281,19 @@ export default function App() {
       debrisSimSpeed: debrisSimPlaying && !debrisScrubbing ? debrisSimSpeed : 0,
       visionaryMode,
       speedCheckMode,
-      debrisSatRadius: debrisDecision === 'move' ? BURN_ORBIT_RADIUS : BASE_ORBIT_RADIUS,
+      debrisSatRadius:
+        debrisDecision === 'move-safe'
+          ? BURN_ORBIT_RADIUS
+          : debrisDecision === 'move-unsafe'
+            ? 1.35
+            : BASE_ORBIT_RADIUS,
       debrisAllowImpact: debrisDecision === 'stay-hit',
+      debrisPassMode:
+        debrisDecision === 'stay-hit'
+          ? 'hit'
+          : debrisDecision === 'move-safe'
+            ? 'far'
+            : 'close',
       isPlaying,
       sidebarOffsetPx: 0,
     });
@@ -482,14 +520,56 @@ export default function App() {
     setFloodMapping(true);
     setFloodHour(DEFAULT_FLOOD_HOUR);
     setUpdatedPcConfirmed(false);
+    setBurnDeltaVCmS(0);
+    setBurnDirection('prograde');
+    setBurnHour(DEFAULT_DEADLINE_HOUR);
+    setBurnApplied(false);
     timeHoursRef.current = 0;
     controllerRef.current?.setTimeHours(0);
     setTimeHours(0);
   }, []);
 
   const handleDebrisMove = useCallback(() => {
-    setDebrisDecision('move');
-    setBurnPreview(true);
+    const trimmed = pcRaw.trim();
+    const parsedPc = trimmed === '' ? NaN : Number(trimmed);
+    const pcValid = Number.isFinite(parsedPc) && parsedPc >= 0 && parsedPc <= 1;
+    if (!pcValid) {
+      setDebrisDecision('move-unsafe');
+      setDebrisDecisionMsg(
+        'Check the Pc in Alerts first — invalid or empty Pc cannot be used for an avoidance burn. Still at risk (not to scale).'
+      );
+      return;
+    }
+    if (timeHours > deadlineHour) {
+      setDebrisDecision('move-unsafe');
+      setDebrisDecisionMsg(
+        `Past upload deadline (hour ${deadlineHour}) — avoidance burn unavailable. Still at risk (not to scale).`
+      );
+      return;
+    }
+    if (fuelPct <= 0) {
+      setDebrisDecision('move-unsafe');
+      setDebrisDecisionMsg(
+        'Fuel remaining is 0% — avoidance burn unavailable. Still at risk (not to scale).'
+      );
+      return;
+    }
+
+    const minH = clampHour(timeHours);
+    const maxH = Math.max(minH, clampHour(deadlineHour));
+    const effectiveBurnHour = Math.max(minH, Math.min(maxH, burnHour));
+    const burn = computeAvoidanceBurn({
+      missDistanceM,
+      sigmaM,
+      cdmPc: parsedPc,
+      burnHour: effectiveBurnHour,
+      deltaVCmS: burnDeltaVCmS,
+      direction: burnDirection,
+    });
+
+    setBurnApplied(true);
+    setBurnPreview(burn.safe);
+    setDebrisDecision(burn.safe ? 'move-safe' : 'move-unsafe');
     controllerRef.current?.resetDebrisSim();
     setDebrisSimSec(0);
     setDebrisSimPlaying(true);
@@ -497,10 +577,29 @@ export default function App() {
     const floodNote = floodMapping
       ? ` Flood-mapping pass at hour ${floodHour} may be affected.`
       : '';
-    setDebrisDecisionMsg(
-      `Avoidance burn applied (illustrative): orbit raised so DEB-02 misses. Fuel remaining: ${fuelPct.toFixed(0)}%; one burn costs ~${ONE_BURN_LIFE_MONTHS} months of mission life.${floodNote}`
-    );
-  }, [debrisSimSpeed, floodHour, floodMapping, fuelPct]);
+    if (burn.safe) {
+      setDebrisDecisionMsg(
+        `Safe (not to scale): ${burn.deltaVCmS.toFixed(2)} cm/s ${burn.direction} burn at hour ${effectiveBurnHour.toFixed(1)} raises miss to ${Math.round(burn.newMissM)} m (Pc ${burn.newPc.toExponential(2)}). One burn costs about ${ONE_BURN_LIFE_MONTHS} months of mission life.${floodNote} Request a new CDM to check for new debris.`
+      );
+    } else {
+      setDebrisDecisionMsg(
+        `Still at risk (not to scale): ${burn.deltaVCmS.toFixed(2)} cm/s ${burn.direction} burn at hour ${effectiveBurnHour.toFixed(1)} only gives ${Math.round(burn.newMissM)} m (Pc ${burn.newPc.toExponential(2)} — Not safe). One burn costs about ${ONE_BURN_LIFE_MONTHS} months of mission life.${floodNote} Request a new CDM to check for new debris.`
+      );
+    }
+  }, [
+    burnDeltaVCmS,
+    burnDirection,
+    burnHour,
+    deadlineHour,
+    debrisSimSpeed,
+    floodHour,
+    floodMapping,
+    fuelPct,
+    missDistanceM,
+    pcRaw,
+    sigmaM,
+    timeHours,
+  ]);
 
   const handleDebrisWait = useCallback(() => {
     const nextHour = clampHour(radarHour);
@@ -534,8 +633,8 @@ export default function App() {
     if (debrisSimSpeed <= 0) setDebrisSimSpeed(1);
     setDebrisDecisionMsg(
       collided
-        ? `Random draw (Pc = ${parsed.toExponential(2)}): collision occurred (illustrative).`
-        : `Random draw (Pc = ${parsed.toExponential(2)}): no collision — debris missed. Click "Show worst case" to view the illustrative collision.`
+        ? `Random draw (Pc = ${parsed.toExponential(2)}): collision occurred (illustrative, not to scale).`
+        : `Random draw (Pc = ${parsed.toExponential(2)}): no collision — SL-16 DEB passes smoothly beside Meghna-Sat 1 (not to scale). Click "Show worst case" to view the illustrative collision.`
     );
   }, [debrisSimSpeed, pcRaw]);
 
@@ -547,7 +646,7 @@ export default function App() {
     setDebrisSimPlaying(true);
     if (debrisSimSpeed <= 0) setDebrisSimSpeed(1);
     setDebrisDecisionMsg(
-      'Showing worst-case illustration: DEB-02 intersects Meghna-Sat 1 at t = 5.2 s.'
+      'Showing worst-case illustration (not to scale): SL-16 DEB intersects Meghna-Sat 1 at t = 5.2 s.'
     );
   }, [debrisSimSpeed]);
 
@@ -568,8 +667,6 @@ export default function App() {
   const pcFormatted = pcValid ? parsedPc.toExponential(1) : 'Check Pc';
   const pcHigh = pcValid && parsedPc >= ACTION_PC_THRESHOLD;
   const hoursRemaining = Math.max(0, CONJUNCTION_HOUR - timeHours);
-  const effectiveSigmaM = computeEffectiveUncertaintyM(sigmaM, timeHours, radarHour);
-  const radarReducedSigma = effectiveSigmaM !== Math.round(sigmaM);
 
   const assumptionsCard = (
     <div
@@ -772,16 +869,8 @@ export default function App() {
                 >
                   <p className="text-[clamp(0.75rem,1.25vw,1rem)] text-[var(--dim)]">Uncertainty (1σ)</p>
                   <p className="mt-1.5 font-mono-num text-[clamp(1.2rem,2.3vw,2.05rem)] font-bold leading-tight text-[var(--ink)]">
-                    ±{effectiveSigmaM} m
+                    ±{sigmaM} m
                   </p>
-                  {radarReducedSigma && (
-                    <p
-                      data-testid="kpi-sigma-note"
-                      className="mt-1 text-[10.5px] font-medium text-[var(--dim)] font-mono-num"
-                    >
-                      post-radar (base ±{sigmaM} m)
-                    </p>
-                  )}
                 </div>
 
                 <div
@@ -872,6 +961,26 @@ export default function App() {
             onResetDefaults={handleResetCdmDefaults}
             onOpenDebrisSim={() => navigateTo('debris-sim')}
             onOpenTracking={() => navigateTo('tracking')}
+            burnDeltaVCmS={burnDeltaVCmS}
+            burnDirection={burnDirection}
+            burnHour={burnHour}
+            burnApplied={burnApplied}
+            onBurnDeltaVChange={(dv) => {
+              setBurnDeltaVCmS(dv);
+              setBurnApplied(false);
+            }}
+            onBurnDirectionChange={(dir) => {
+              setBurnDirection(dir);
+              setBurnApplied(false);
+            }}
+            onBurnHourChange={(h) => {
+              setBurnHour(clampHour(h));
+              setBurnApplied(false);
+            }}
+            onApplyBurnToSim={() => {
+              handleDebrisMove();
+              navigateTo('debris-sim');
+            }}
           />
         )}
 
@@ -993,6 +1102,7 @@ export default function App() {
           <EncounterSection
             missDistanceM={missDistanceM}
             sigmaM={sigmaM}
+            pcRaw={pcRaw}
             onMissChange={setMissDistanceM}
             onSigmaChange={setSigmaM}
             radarHour={radarHour}
