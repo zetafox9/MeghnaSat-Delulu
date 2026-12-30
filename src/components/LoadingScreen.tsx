@@ -264,8 +264,8 @@ function MetallicSatelliteIcon({ settled }: { settled: boolean }) {
 }
 
 export function LoadingScreen({ visible, progress, ready, onEnter }: LoadingScreenProps) {
-  const pct = Math.min(100, Math.max(0, progress));
-  const settled = pct >= 99 || ready;
+  const pct = Math.min(100, Math.max(1, progress));
+  const settled = pct >= 99.5;
 
   // Smooth aerodynamic deceleration intensity (1 at start -> 0 when settled)
   const fallIntensity = settled ? 0 : Math.max(0.18, 1 - pct / 115);
@@ -331,30 +331,35 @@ export function LoadingScreen({ visible, progress, ready, onEnter }: LoadingScre
 
       {/* Balanced responsive stage: card on left + Camp-26 event crest on right (stacked above on mobile) */}
       <div className="relative z-10 flex w-full max-w-[1020px] flex-col items-center justify-center gap-7 lg:flex-row lg:items-center lg:gap-12">
-        {/* 3rd BSCF National Astronomy Camp-26 event logo (above card on mobile, right side on desktop) */}
+        {/* 3rd BSCF National Astronomy Camp-26 event logo inside a smaller symmetrical circle */}
         <div
           data-testid="loader-camp-logo"
           className={`order-1 flex shrink-0 items-center justify-center lg:order-2 ${
             settled ? 'camp-logo-settled' : 'camp-logo-float'
           }`}
         >
-          <div className="relative flex items-center justify-center p-2">
-            {/* Very faint matching blue-purple-magenta ambient outer glow */}
+          <div className="relative flex items-center justify-center">
+            {/* Soft blue-purple-magenta ambient outer halo */}
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute inset-0 rounded-full"
+              className="pointer-events-none absolute -inset-3 rounded-full"
               style={{
                 background:
-                  'radial-gradient(ellipse at 48% 46%, rgba(0,82,255,0.22) 0%, rgba(122,0,184,0.18) 38%, rgba(255,0,85,0.16) 62%, transparent 78%)',
-                filter: 'blur(26px)',
+                  'radial-gradient(circle, rgba(0,82,255,0.24) 0%, rgba(122,0,184,0.22) 45%, rgba(255,0,85,0.18) 70%, transparent 82%)',
+                filter: 'blur(20px)',
               }}
             />
-            <img
-              src={CAMP_LOGO_URL}
-              alt="3rd BSCF National Astronomy Camp-26 logo"
-              referrerPolicy="no-referrer"
-              className="relative h-auto w-[210px] sm:w-[250px] lg:w-[320px] xl:w-[350px] select-none object-contain drop-shadow-[0_0_22px_rgba(122,0,184,0.42)] drop-shadow-[0_0_10px_rgba(255,0,85,0.28)]"
-            />
+            <div
+              data-testid="loader-camp-logo-circle"
+              className="relative flex aspect-square w-[164px] sm:w-[190px] lg:w-[224px] xl:w-[242px] items-center justify-center overflow-hidden rounded-full border border-[#a855f7]/50 bg-[#09061a]/75 p-3 sm:p-4 shadow-[0_0_28px_rgba(122,0,184,0.38),0_0_12px_rgba(255,0,85,0.24),inset_0_1px_0_rgba(255,255,255,0.14)]"
+            >
+              <img
+                src={CAMP_LOGO_URL}
+                alt="3rd BSCF National Astronomy Camp-26 logo"
+                referrerPolicy="no-referrer"
+                className="h-full w-full select-none object-contain drop-shadow-[0_0_12px_rgba(122,0,184,0.35)]"
+              />
+            </div>
           </div>
         </div>
 
@@ -449,21 +454,23 @@ export function LoadingScreen({ visible, progress, ready, onEnter }: LoadingScre
             <div className="mt-6">
               <div className="flex items-center justify-between text-xs text-[#d6c8eb] mb-2">
                 <span>
-                  {ready
+                  {ready || settled
                     ? 'Descent stabilized · Scene ready'
                     : 'Entering orbit · Loading 3D Earth & meteoroids…'}
                 </span>
-                <span className="font-mono-num font-semibold text-white">{Math.round(pct)}%</span>
+                <span data-testid="loader-progress-pct" className="font-mono-num font-semibold text-white">
+                  {Math.round(pct)}%
+                </span>
               </div>
 
               <div className="relative pt-10 pb-0.5">
-                {/* GPU-composited track traveler keeping the metallic satellite synced to progress % */}
+                {/* GPU-composited track traveler driven directly by requestAnimationFrame */}
                 <div
                   aria-hidden="true"
                   className="pointer-events-none absolute inset-x-0 top-0 h-9 overflow-visible"
                 >
                   <div
-                    className="absolute inset-0 will-change-transform transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+                    className="absolute inset-0 will-change-transform"
                     style={{ transform: `translate3d(${pct}%, 0, 0)` }}
                   >
                     <div
@@ -477,8 +484,8 @@ export function LoadingScreen({ visible, progress, ready, onEnter }: LoadingScre
 
                 <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-[#050314] border border-[rgba(122,0,184,0.35)]">
                   <div
-                    className="loader-progress-bar h-full w-full origin-left rounded-full will-change-transform transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
-                    style={{ transform: `scaleX(${Math.max(0.06, pct / 100)})` }}
+                    className="loader-progress-bar h-full w-full origin-left rounded-full will-change-transform"
+                    style={{ transform: `scaleX(${pct / 100})` }}
                   />
                 </div>
               </div>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Info } from 'lucide-react';
+import { ChevronDown, ChevronUp, Eye, EyeOff, Info } from 'lucide-react';
 import {
   ACTION_PC_THRESHOLD,
   CameraMode,
@@ -35,7 +35,8 @@ export default function App() {
 
   const [showLoader, setShowLoader] = useState(!autostart);
   const [texturesReady, setTexturesReady] = useState(false);
-  const [loadProgress, setLoadProgress] = useState(autostart ? 100 : 12);
+  const [loadProgress, setLoadProgress] = useState(autostart ? 100 : 1);
+  const [uiHidden, setUiHidden] = useState(false);
 
   // Hash-based routing across the 6 active pages
   const [route, setRoute] = useState(() =>
@@ -115,45 +116,42 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
-  // Smooth loading screen progress & auto-dismiss after Earth textures load
+  // Constant-speed linear 1% -> 100% progress via requestAnimationFrame (never pauses, jumps, or sticks)
   useEffect(() => {
     if (!showLoader) return;
     let cancelled = false;
-    const startMs = performance.now();
-    const minDwellMs = 3600;
+    let rafId = 0;
+    let exitTimer = 0;
+    let lastMs = performance.now();
+    let elapsedMs = 0;
+    const durationMs = 4000;
 
-    const timer = window.setInterval(() => {
+    const step = (now: number) => {
       if (cancelled) return;
-      const elapsed = performance.now() - startMs;
-      const timeRatio = Math.min(1, elapsed / minDwellMs);
-      setLoadProgress((prev) => {
-        const target = texturesReady
-          ? Math.max(prev, timeRatio * 100)
-          : Math.min(86, 12 + timeRatio * 74);
-        return Math.max(prev, target);
-      });
-      if (texturesReady && elapsed >= minDwellMs) {
+      const dt = Math.min(50, Math.max(0, now - lastMs));
+      lastMs = now;
+      elapsedMs += dt;
+      const ratio = Math.min(1, elapsedMs / durationMs);
+      const nextPct = 1 + ratio * 99;
+      setLoadProgress(nextPct);
+      if (ratio < 1) {
+        rafId = window.requestAnimationFrame(step);
+      } else {
         setLoadProgress(100);
-        window.setTimeout(() => {
+        exitTimer = window.setTimeout(() => {
           if (!cancelled) setShowLoader(false);
-        }, 280);
-        window.clearInterval(timer);
+        }, 260);
       }
-    }, 80);
+    };
 
-    const fallback = window.setTimeout(() => {
-      if (!cancelled) {
-        setLoadProgress(100);
-        setShowLoader(false);
-      }
-    }, 5500);
+    rafId = window.requestAnimationFrame(step);
 
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
-      window.clearTimeout(fallback);
+      window.cancelAnimationFrame(rafId);
+      if (exitTimer) window.clearTimeout(exitTimer);
     };
-  }, [showLoader, texturesReady]);
+  }, [showLoader]);
 
   // Detect user reduced-motion preference & sync root class
   useEffect(() => {
@@ -338,11 +336,11 @@ export default function App() {
   }, []);
 
   const handleZoomIn = useCallback(() => {
-    controllerRef.current?.zoomBy(0.84);
+    controllerRef.current?.zoomBy(0.82);
   }, []);
 
   const handleZoomOut = useCallback(() => {
-    controllerRef.current?.zoomBy(1.18);
+    controllerRef.current?.zoomBy(1.22);
   }, []);
 
   const handleEarthRotate = useCallback((dx: number, dy: number) => {
@@ -474,16 +472,57 @@ export default function App() {
         />
       )}
 
-      {/* Sleek single-row 6-item floating horizontal pill navigation bar */}
-      <Sidebar activeNav={route.nav} onNavigate={navigateTo} />
+      {/* Sleek single-row 6-item floating horizontal pill navigation bar & presentation timer */}
+      <div
+        data-ui-hidden={uiHidden && !hideScene ? 'true' : undefined}
+        className={`fixed inset-0 z-40 pointer-events-none transition-[opacity,transform] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-[opacity,transform] ${
+          uiHidden && !hideScene
+            ? 'opacity-0 -translate-y-1.5'
+            : 'opacity-100 translate-y-0'
+        }`}
+      >
+        <Sidebar activeNav={route.nav} onNavigate={navigateTo} />
+        <TimerPill visible={route.page === 'tracking'} />
+      </div>
 
-      {/* Persistent presentation stopwatch (visible only on Live Tracking, keeps running across pages) */}
-      <TimerPill visible={route.page === 'tracking'} />
+      {/* Tiny always-reachable Hide / Show UI toggle button on 3D views */}
+      {!hideScene && (
+        <button
+          type="button"
+          data-testid="toggle-ui-visibility"
+          aria-pressed={uiHidden}
+          aria-label={uiHidden ? 'Show labels and UI buttons' : 'Hide labels and UI buttons'}
+          title={uiHidden ? 'Show UI' : 'Hide UI'}
+          onClick={() => setUiHidden((h) => !h)}
+          className={`fixed right-3.5 sm:right-5 z-[45] inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-[opacity,transform,background-color,border-color,color] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            route.page === 'tracking' ? 'top-[62px] lg:top-[122px]' : 'top-[62px] lg:top-[76px]'
+          } ${
+            uiHidden
+              ? 'border-white/20 bg-[#070516]/45 text-white/75 backdrop-blur-md opacity-70 hover:opacity-100 hover:bg-[#070516]/80 hover:border-[#a855f7]/60 hover:text-white'
+              : 'floating-control-pill text-[var(--ink)] hover:border-[var(--sun)]'
+          }`}
+        >
+          {uiHidden ? (
+            <>
+              <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>UI</span>
+            </>
+          ) : (
+            <>
+              <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Hide UI</span>
+            </>
+          )}
+        </button>
+      )}
 
       {/* Full-width main content area cleanly below the floating top navigation bar */}
       <main
-        className={`relative z-10 w-full max-w-none px-4 sm:px-6 lg:px-7 pointer-events-none ${
+        data-ui-hidden={uiHidden && !hideScene ? 'true' : undefined}
+        className={`relative z-10 w-full max-w-none px-4 sm:px-6 lg:px-7 pointer-events-none transition-[opacity,transform] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-[opacity,transform] ${
           route.page === 'dashboard' ? 'pt-[64px] lg:pt-[74px] h-full' : 'pt-[64px] lg:pt-[74px]'
+        } ${
+          uiHidden && !hideScene ? 'opacity-0 translate-y-1.5 scale-[0.992]' : 'opacity-100 translate-y-0 scale-100'
         }`}
       >
         <div
@@ -546,7 +585,7 @@ export default function App() {
               >
                 <p className="text-[clamp(0.75rem,1.25vw,1rem)] text-[var(--dim)]">Miss distance</p>
                 <p className="mt-1.5 font-mono-num text-[clamp(1.2rem,2.3vw,2.05rem)] font-bold leading-tight text-[var(--ink)]">
-                  {missDistanceM} m
+                  420 m
                 </p>
               </div>
 
@@ -557,7 +596,7 @@ export default function App() {
               >
                 <p className="text-[clamp(0.75rem,1.25vw,1rem)] text-[var(--dim)]">Uncertainty (1σ)</p>
                 <p className="mt-1.5 font-mono-num text-[clamp(1.2rem,2.3vw,2.05rem)] font-bold leading-tight text-[var(--ink)]">
-                  {sigmaM} m
+                  ±650 m
                 </p>
               </div>
 
@@ -568,7 +607,7 @@ export default function App() {
               >
                 <p className="text-[clamp(0.75rem,1.25vw,1rem)] text-[var(--dim)]">Closest approach</p>
                 <p className="mt-1.5 font-mono-num text-[clamp(1.2rem,2.3vw,2.05rem)] font-bold leading-tight text-[var(--sun)]">
-                  {hoursRemaining.toFixed(1)} h
+                  26 hours
                 </p>
               </div>
 

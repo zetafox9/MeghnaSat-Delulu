@@ -838,11 +838,11 @@ export class OrbitSceneController {
 
   public zoomBy(deltaFactor: number): void {
     if (this.state.sectionIndex === 1) {
-      this.encZoom = clampZoom(this.encZoom * deltaFactor, 0.42, 2.4);
+      this.encZoom = clampZoom(this.encZoom * deltaFactor, 0.38, 2.8);
     } else if (this.state.mode === 'satellite') {
-      this.satZoom = clampZoom(this.satZoom * deltaFactor, 0.45, 2.4);
+      this.satZoom = clampZoom(this.satZoom * deltaFactor, 0.38, 2.8);
     } else {
-      this.orbitZoom = clampZoom(this.orbitZoom * deltaFactor, 0.58, 1.9);
+      this.orbitZoom = clampZoom(this.orbitZoom * deltaFactor, 0.26, 2.8);
     }
     this.updateSceneDataAttributes(true);
   }
@@ -1007,10 +1007,9 @@ export class OrbitSceneController {
       return;
     }
     if (this.state.sectionIndex > 0) return; // Allow normal page scrolling on lower sections
-    if (e.ctrlKey || e.metaKey) {
-      e.preventDefault();
-      this.zoomBy(e.deltaY > 0 ? 1.08 : 0.92);
-    }
+    e.preventDefault();
+    const clampedDelta = Math.max(-120, Math.min(120, e.deltaY));
+    this.zoomBy(Math.exp(clampedDelta * 0.0014));
   };
 
   private handleKeyDown = (e: KeyboardEvent) => {
@@ -1404,9 +1403,10 @@ export class OrbitSceneController {
       );
     } else if (st.mode === 'topdown') {
       // 2D Top-Down overhead view directly above Bangladesh / Meghna conjunction point
+      const topDist = Math.max(1.75, 4.45 * aspectScale * this.orbitZoom);
       _vDesiredPos
         .set(CONJUNCTION_POINT[0], CONJUNCTION_POINT[1], CONJUNCTION_POINT[2])
-        .multiplyScalar(4.45 * aspectScale * this.orbitZoom);
+        .multiplyScalar(topDist);
       _vDesiredUp.set(SAT_TANGENT[0], SAT_TANGENT[1], SAT_TANGENT[2]).normalize();
     } else if (st.mode === 'satellite') {
       // ONBOARD CHASE / SATELLITE POV moving along orbital spline with banking/roll, foreground spacecraft & micro-vibration
@@ -1449,7 +1449,8 @@ export class OrbitSceneController {
       // 3D Earth Orbit view centered on Asia / Bangladesh (-Z hemisphere at t=0)
       const baseAz = Math.PI + this.orbitYaw + (calm || st.sectionIndex > 0 ? 0 : s * 0.018);
       const baseEl = this.orbitPitch;
-      const baseDist =
+      const baseDist = Math.max(
+        1.75,
         (st.sectionIndex === 2
           ? 5.65
           : st.sectionIndex === 3
@@ -1457,8 +1458,9 @@ export class OrbitSceneController {
             : st.sectionIndex === 6
               ? 7.05
               : 6.9) *
-        aspectScale *
-        this.orbitZoom;
+          aspectScale *
+          this.orbitZoom
+      );
       _vDesiredPos.set(
         Math.sin(baseAz) * Math.cos(baseEl) * baseDist,
         Math.sin(baseEl) * baseDist,
