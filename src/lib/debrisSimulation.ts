@@ -18,6 +18,8 @@ export const SAT_COLLAPSE_SEC = 5.2;
 
 export const SIM_SPEED_PRESETS = [0, 0.5, 1, 2, 3] as const;
 
+export const LEO_ORBITAL_SPEED_MAX_KMS = 7.6;
+
 export interface DebrisSimItem {
   id: string;
   label: string;
@@ -34,17 +36,13 @@ export interface DebrisSimItem {
   trajectorySummary: string;
   colorHex: number;
   baseSpeedKms: number;
-  postImpactSpeedKms: number | null;
-  deltaVLossKms: number;
   massKg: number;
 }
 
 export interface DebrisSpeedTelemetry {
-  preImpactSpeedKms: number;
+  orbitalSpeedKms: number;
   currentSpeedKms: number;
   currentSpeedKmh: number;
-  deltaVLossKms: number;
-  postImpactSpeedKms: number | null;
   impactOccurred: boolean;
   massKg: number;
 }
@@ -96,21 +94,21 @@ export function len3(a: Vec3Tuple): number {
 
 /**
  * Computes Meghna-Sat 1's position in Debris Simulation mode using the exact
- * same orbital law, radius, and period as Live Tracking.
+ * same orbital law, radius, and period as Live Tracking (shifts to BURN_ORBIT_RADIUS when moved).
  */
-export function getSimSatellitePos(simSec: number): Vec3Tuple {
+export function getSimSatellitePos(simSec: number, radius = BASE_ORBIT_RADIUS): Vec3Tuple {
   const clamped = Math.max(0, Math.min(SAT_COLLAPSE_SEC, simSec));
   const tHours = SIM_SAT_START_HOUR + clamped * SIM_HOURS_PER_SEC;
-  return computeOrbitPoint(tHours, SAT_TANGENT, SAT_PERIOD_HOURS, BASE_ORBIT_RADIUS);
+  return computeOrbitPoint(tHours, SAT_TANGENT, SAT_PERIOD_HOURS, radius);
 }
 
 /**
  * Computes Meghna-Sat 1's forward look-target point along the same orbit.
  */
-export function getSimSatelliteNextPos(simSec: number): Vec3Tuple {
+export function getSimSatelliteNextPos(simSec: number, radius = BASE_ORBIT_RADIUS): Vec3Tuple {
   const clamped = Math.max(0, Math.min(SAT_COLLAPSE_SEC, simSec));
   const tHours = SIM_SAT_START_HOUR + clamped * SIM_HOURS_PER_SEC + 0.015;
-  return computeOrbitPoint(tHours, SAT_TANGENT, SAT_PERIOD_HOURS, BASE_ORBIT_RADIUS);
+  return computeOrbitPoint(tHours, SAT_TANGENT, SAT_PERIOD_HOURS, radius);
 }
 
 /**
@@ -171,11 +169,11 @@ const RAW_DEBRIS_SPECS: RawFlybySpec[] = [
     exitLat: 4,
     exitRadius: 3.25,
     passRegion: 'Arabian Sea → Bay of Bengal',
-    trajectoryType: 'High western flyby',
+    trajectoryType: 'High western orbital pass',
     missReason: 'Passed above and west of Meghna-Sat 1 before continuing east over the Indian Ocean.',
-    trajectorySummary: 'Curved west-to-east hyperbolic flyby staying comfortably above Earth’s atmosphere.',
+    trajectorySummary: 'Illustrative curved west-to-east LEO pass staying comfortably above Earth’s atmosphere.',
     colorHex: 0xf2805c,
-    baseSpeedKms: 9.4,
+    baseSpeedKms: 7.35,
     massKg: 6.2,
   },
   {
@@ -193,12 +191,12 @@ const RAW_DEBRIS_SPECS: RawFlybySpec[] = [
     exitLon: 48,
     exitLat: 30,
     exitRadius: 3.1,
-    passRegion: 'South Asia (Direct Impact)',
-    trajectoryType: 'Hypervelocity intercept',
-    missReason: 'Direct collision with Meghna-Sat 1 at t = 5.2 s, causing catastrophic structural collapse.',
-    trajectorySummary: 'Converged directly onto Meghna-Sat 1’s exact orbital coordinates, shattering the bus into drifting wreckage.',
+    passRegion: 'South Asia (Conjunction Zone)',
+    trajectoryType: 'Orbital plane crossing',
+    missReason: 'Crosses Meghna-Sat 1’s track at t = 5.2 s in the illustrative worst-case pass.',
+    trajectorySummary: 'Converges onto Meghna-Sat 1’s orbital coordinates unless an avoidance burn raises the orbit.',
     colorHex: 0xffd275,
-    baseSpeedKms: 12.8,
+    baseSpeedKms: 7.55,
     massKg: 14.5,
   },
   {
@@ -221,7 +219,7 @@ const RAW_DEBRIS_SPECS: RawFlybySpec[] = [
     missReason: 'Steeper northern inclination kept it well clear of both Meghna-Sat 1 and the atmosphere.',
     trajectorySummary: 'High-inclination sweep curving north of the Himalayas and escaping back into high orbit.',
     colorHex: 0xf2805c,
-    baseSpeedKms: 11.2,
+    baseSpeedKms: 7.28,
     massKg: 4.8,
   },
   {
@@ -244,7 +242,7 @@ const RAW_DEBRIS_SPECS: RawFlybySpec[] = [
     missReason: 'Crossed the southern hemisphere far below Meghna-Sat 1’s latitude and orbital plane.',
     trajectorySummary: 'Wide southern arc passing safely past Earth’s sunlit limb without entering the atmosphere.',
     colorHex: 0xf2805c,
-    baseSpeedKms: 8.6,
+    baseSpeedKms: 7.42,
     massKg: 3.1,
   },
   {
@@ -267,7 +265,7 @@ const RAW_DEBRIS_SPECS: RawFlybySpec[] = [
     missReason: 'Altitude separation of +0.50 R⊕ placed it far above Meghna-Sat 1’s orbital shell.',
     trajectorySummary: 'Fast elevated pass sweeping high above the northern hemisphere and out toward the Pacific.',
     colorHex: 0xf2805c,
-    baseSpeedKms: 10.5,
+    baseSpeedKms: 7.18,
     massKg: 2.4,
   },
   {
@@ -290,7 +288,7 @@ const RAW_DEBRIS_SPECS: RawFlybySpec[] = [
     missReason: 'Eastern lead-angle offset carried it safely past Earth’s limb after the satellite breakup.',
     trajectorySummary: 'Curved oblique trajectory skimming high east of Indonesia before slingshotting south.',
     colorHex: 0xf2805c,
-    baseSpeedKms: 13.4,
+    baseSpeedKms: 7.22,
     massKg: 5.5,
   },
   {
@@ -313,7 +311,7 @@ const RAW_DEBRIS_SPECS: RawFlybySpec[] = [
     missReason: 'Large cross-track and altitude clearance kept it completely away from Earth and the satellite.',
     trajectorySummary: 'Outer deep-space curve passing smoothly past Australia’s horizon.',
     colorHex: 0xf2805c,
-    baseSpeedKms: 7.9,
+    baseSpeedKms: 7.12,
     massKg: 3.9,
   },
 ];
@@ -337,16 +335,6 @@ export const DEBRIS_SIM_ITEMS: DebrisSimItem[] = RAW_DEBRIS_SPECS.map((spec) => 
   const exitPos = vecFromLonLat(spec.exitLon, spec.exitLat, spec.exitRadius);
   const controlPos = controlPointForMid(startPos, midTarget, exitPos);
 
-  // Realistic partially inelastic momentum & structural-breakup speed loss for impacting debris
-  // Using satellite bus mass ~145 kg and effective restitution/fragmentation drag factor
-  const postImpactSpeedKms = spec.hitsSatellite
-    ? Number((spec.baseSpeedKms * 0.655).toFixed(2))
-    : null;
-  const deltaVLossKms =
-    postImpactSpeedKms !== null
-      ? Number((spec.baseSpeedKms - postImpactSpeedKms).toFixed(2))
-      : 0;
-
   return {
     id: spec.id,
     label: spec.label,
@@ -363,67 +351,31 @@ export const DEBRIS_SIM_ITEMS: DebrisSimItem[] = RAW_DEBRIS_SPECS.map((spec) => 
     trajectorySummary: spec.trajectorySummary,
     colorHex: spec.colorHex,
     baseSpeedKms: spec.baseSpeedKms,
-    postImpactSpeedKms,
-    deltaVLossKms,
     massKg: spec.massKg,
   };
 });
 
 /**
- * Computes real-time LEO velocity telemetry for a debris fragment at `simSec`,
- * including mild gravitational speed-up near perigee and realistic impact Δv loss
- * for DEB-02 upon colliding with Meghna-Sat 1 at `t = SAT_COLLAPSE_SEC`.
+ * Computes illustrative LEO orbital speed telemetry (capped at ~7.6 km/s orbital speed
+ * around 540 km altitude; no fabricated post-impact velocity).
  */
 export function computeDebrisSpeedTelemetry(
   item: DebrisSimItem,
   simSec: number
 ): DebrisSpeedTelemetry {
   const t = Math.max(0, Math.min(SIM_TOTAL_DURATION_SEC, simSec));
-  const preImpact = item.baseSpeedKms;
-
-  // Mild orbital gravity-assist bump peaking around closest approach (+0.45 km/s max)
   const distFromClosest = Math.abs(t - item.closestSec);
-  const perigeeBoost = 0.35 * Math.exp(-(distFromClosest * distFromClosest) / 5.5);
+  const perigeeVariation = 0.04 * Math.exp(-(distFromClosest * distFromClosest) / 5.5);
+  const curr = Number(
+    Math.min(LEO_ORBITAL_SPEED_MAX_KMS, item.baseSpeedKms + perigeeVariation).toFixed(2)
+  );
+  const impactOccurred = item.hitsSatellite && item.satHitSec !== null && t >= item.satHitSec;
 
-  if (item.hitsSatellite && item.satHitSec !== null && item.postImpactSpeedKms !== null) {
-    if (t < item.satHitSec) {
-      const curr = Number((preImpact + perigeeBoost * 0.6).toFixed(2));
-      return {
-        preImpactSpeedKms: preImpact,
-        currentSpeedKms: curr,
-        currentSpeedKmh: Math.round(curr * 3600),
-        deltaVLossKms: 0,
-        postImpactSpeedKms: item.postImpactSpeedKms,
-        impactOccurred: false,
-        massKg: item.massKg,
-      };
-    }
-    // Smooth momentum impulse deceleration over 0.38 s after collision
-    const age = t - item.satHitSec;
-    const decelRatio = 1 - Math.exp(-age / 0.14);
-    const curr = Number(
-      (preImpact - (preImpact - item.postImpactSpeedKms) * decelRatio).toFixed(2)
-    );
-    const lostSoFar = Number((preImpact - curr).toFixed(2));
-    return {
-      preImpactSpeedKms: preImpact,
-      currentSpeedKms: curr,
-      currentSpeedKmh: Math.round(curr * 3600),
-      deltaVLossKms: lostSoFar > 0.05 ? lostSoFar : item.deltaVLossKms,
-      postImpactSpeedKms: item.postImpactSpeedKms,
-      impactOccurred: true,
-      massKg: item.massKg,
-    };
-  }
-
-  const curr = Number((preImpact + perigeeBoost).toFixed(2));
   return {
-    preImpactSpeedKms: preImpact,
+    orbitalSpeedKms: item.baseSpeedKms,
     currentSpeedKms: curr,
     currentSpeedKmh: Math.round(curr * 3600),
-    deltaVLossKms: 0,
-    postImpactSpeedKms: null,
-    impactOccurred: false,
+    impactOccurred,
     massKg: item.massKg,
   };
 }

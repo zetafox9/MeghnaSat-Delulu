@@ -2,10 +2,23 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Eye, EyeOff, Info } from 'lucide-react';
 import {
   ACTION_PC_THRESHOLD,
+  BASE_ORBIT_RADIUS,
+  BURN_ORBIT_RADIUS,
   CameraMode,
   CONJUNCTION_HOUR,
+  DEFAULT_CDM_PC_RAW,
+  DEFAULT_DEADLINE_HOUR,
+  DEFAULT_FLOOD_HOUR,
+  DEFAULT_FUEL_PCT,
+  DEFAULT_MISS_DISTANCE_M,
+  DEFAULT_RADAR_HOUR,
+  DEFAULT_SATELLITE_SPEED,
+  DEFAULT_UNCERTAINTY_M,
   NavTarget,
+  ONE_BURN_LIFE_MONTHS,
   TEAM_INFO,
+  clampHour,
+  computeEffectiveUncertaintyM,
   evaluateDecision,
   parseHashRoute,
   routeToHash,
@@ -16,10 +29,15 @@ import { TimerPill } from './components/TimerPill';
 import { ViewportControls } from './components/ViewportControls';
 import { SatellitesPage } from './components/SatellitesPage';
 import { EncounterSection } from './components/EncounterSection';
+import { DecisionSection } from './components/DecisionSection';
 import { LoadingScreen } from './components/LoadingScreen';
 import { OrbitJoystick } from './components/OrbitJoystick';
 import { HomepageStorySections } from './components/HomepageStorySections';
-import { DebrisSimPage, type SpeedOverlayUpdater } from './components/DebrisSimPage';
+import {
+  DebrisSimPage,
+  type DebrisDecisionMode,
+  type SpeedOverlayUpdater,
+} from './components/DebrisSimPage';
 import { AnimatedPanel } from './components/AnimatedPanel';
 
 const DASHBOARD_BG_URL = `${import.meta.env.BASE_URL}assets/aistudio/image_22f7c0e0.png`;
@@ -43,28 +61,37 @@ export default function App() {
     parseHashRoute(typeof window !== 'undefined' ? window.location.hash : '')
   );
 
-  // Shared state across all 6 pages (collision probability Pc = 8.5e-4)
+  // Shared state across all 7 pages (official CDM-2026-884 defaults)
   const [trackingMode, setTrackingMode] = useState<CameraMode>('orbit');
   const [burnPreview, setBurnPreview] = useState(false);
   const [isPlaying, setIsPlaying] = useState(true);
-  const [satelliteSpeed, setSatelliteSpeed] = useState(0.14);
+  const [satelliteSpeed, setSatelliteSpeed] = useState(DEFAULT_SATELLITE_SPEED);
   const [timeHours, setTimeHours] = useState(0);
-  const [missDistanceM, setMissDistanceM] = useState(208);
-  const [sigmaM, setSigmaM] = useState(150);
-  const [pcRaw] = useState('0.00085');
-  const [radarHour] = useState(5);
-  const [deadlineHour] = useState(14);
-  const [floodMapping] = useState(true);
+  const [missDistanceM, setMissDistanceM] = useState(DEFAULT_MISS_DISTANCE_M);
+  const [sigmaM, setSigmaM] = useState(DEFAULT_UNCERTAINTY_M);
+  const [pcRaw, setPcRaw] = useState(DEFAULT_CDM_PC_RAW);
+  const [radarHour, setRadarHour] = useState(DEFAULT_RADAR_HOUR);
+  const [deadlineHour, setDeadlineHour] = useState(DEFAULT_DEADLINE_HOUR);
+  const [fuelPct, setFuelPct] = useState(DEFAULT_FUEL_PCT);
+  const [floodMapping, setFloodMapping] = useState(true);
+  const [floodHour, setFloodHour] = useState(DEFAULT_FLOOD_HOUR);
+  const [updatedPcConfirmed, setUpdatedPcConfirmed] = useState(false);
 
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [assumptionsCollapsed, setAssumptionsCollapsed] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(false);
   const [debrisSimSpeed, setDebrisSimSpeed] = useState(1);
   const [debrisSimSec, setDebrisSimSec] = useState(0);
-  const [debrisSimPlaying, setDebrisSimPlaying] = useState(true);
+  const [debrisSimPlaying, setDebrisSimPlaying] = useState(false);
   const [debrisScrubbing, setDebrisScrubbing] = useState(false);
+  const [debrisDecision, setDebrisDecision] = useState<DebrisDecisionMode>('default');
+  const [debrisDecisionMsg, setDebrisDecisionMsg] = useState<string | null>(null);
   const [visionaryMode, setVisionaryMode] = useState(false);
   const [speedCheckMode, setSpeedCheckMode] = useState(false);
+
+  const timeHoursRef = useRef(timeHours);
+  timeHoursRef.current = timeHours;
+  const lastClockTickMsRef = useRef(performance.now());
 
   // Listen to hash changes (back/forward browser navigation or direct URL hash)
   useEffect(() => {
@@ -82,9 +109,12 @@ export default function App() {
         radarHour,
         deadlineHour,
         currentHour: timeHours,
+        fuelPct,
         floodMapping,
+        floodHour,
+        updatedPcConfirmed,
       }),
-    [pcRaw, radarHour, deadlineHour, timeHours, floodMapping]
+    [pcRaw, radarHour, deadlineHour, timeHours, fuelPct, floodMapping, floodHour, updatedPcConfirmed]
   );
 
   // Active 3D camera mode driven by current page
@@ -178,13 +208,15 @@ export default function App() {
           mode: effectiveMode,
           timeHours: 0,
           burnPreview: false,
-          radarHour: 5,
-          deadlineHour: 14,
-          missDistanceM: 208,
-          sigmaM: 150,
+          radarHour: DEFAULT_RADAR_HOUR,
+          deadlineHour: DEFAULT_DEADLINE_HOUR,
+          missDistanceM: DEFAULT_MISS_DISTANCE_M,
+          sigmaM: DEFAULT_UNCERTAINTY_M,
           sectionIndex: sceneIndex,
           reducedMotion: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
-          satelliteSpeed: 0.14,
+          satelliteSpeed: DEFAULT_SATELLITE_SPEED,
+          debrisSatRadius: BASE_ORBIT_RADIUS,
+          debrisAllowImpact: false,
           isPlaying: true,
           sidebarOffsetPx: 0,
         },
@@ -222,6 +254,8 @@ export default function App() {
       debrisSimSpeed: debrisSimPlaying && !debrisScrubbing ? debrisSimSpeed : 0,
       visionaryMode,
       speedCheckMode,
+      debrisSatRadius: debrisDecision === 'move' ? BURN_ORBIT_RADIUS : BASE_ORBIT_RADIUS,
+      debrisAllowImpact: debrisDecision === 'stay-hit',
       isPlaying,
       sidebarOffsetPx: 0,
     });
@@ -238,22 +272,39 @@ export default function App() {
     debrisSimSpeed,
     debrisSimPlaying,
     debrisScrubbing,
+    debrisDecision,
     visionaryMode,
     speedCheckMode,
     isPlaying,
   ]);
 
-  // Sync displayed orbital clock at 5 Hz while playing (zero React re-renders per frame)
+  // Authoritative orbital clock that keeps running on Dashboard, Alerts, Team & scrolled views (stops at hour 26)
   useEffect(() => {
-    if (!isPlaying) return;
+    lastClockTickMsRef.current = performance.now();
+    if (!isPlaying || satelliteSpeed <= 0) return;
+
     const id = window.setInterval(() => {
-      const ctrl = controllerRef.current;
-      if (!ctrl) return;
-      const t = ctrl.getTimeHours();
-      setTimeHours((prev) => (Math.abs(t - prev) > 0.01 ? t : prev));
-    }, 200);
+      const now = performance.now();
+      const dt = Math.min(0.25, Math.max(0, (now - lastClockTickMsRef.current) / 1000));
+      lastClockTickMsRef.current = now;
+      if (dt <= 0) return;
+
+      const next = Math.min(
+        CONJUNCTION_HOUR,
+        timeHoursRef.current + (dt / 2.4) * satelliteSpeed
+      );
+      if (Math.abs(next - timeHoursRef.current) > 0.0001) {
+        timeHoursRef.current = next;
+        controllerRef.current?.setTimeHours(next);
+        setTimeHours(next);
+      }
+      if (next >= CONJUNCTION_HOUR) {
+        setIsPlaying(false);
+      }
+    }, 100);
+
     return () => window.clearInterval(id);
-  }, [isPlaying]);
+  }, [isPlaying, satelliteSpeed]);
 
   // Sync Debris Simulation clock (no audio)
   useEffect(() => {
@@ -261,7 +312,8 @@ export default function App() {
       return;
     }
     setDebrisSimSec(0);
-    setDebrisSimPlaying(true);
+    setDebrisSimPlaying(false);
+    controllerRef.current?.resetDebrisSim();
     const id = window.setInterval(() => {
       const ctrl = controllerRef.current;
       if (!ctrl) return;
@@ -279,16 +331,21 @@ export default function App() {
       const covered =
         route.page === 'homepage' ||
         route.page === 'dashboard' ||
+        route.page === 'alerts' ||
         ((route.page === 'analytics' ||
           route.page === 'satellites' ||
           route.page === 'debris-sim') &&
           window.scrollY > window.innerHeight * 0.92);
       controllerRef.current?.setOverlayPaused(covered);
+      if (!covered) {
+        controllerRef.current?.setTimeHours(timeHoursRef.current);
+      }
     };
     syncOverlayPause();
     if (
       route.page !== 'homepage' &&
       route.page !== 'dashboard' &&
+      route.page !== 'alerts' &&
       route.page !== 'analytics' &&
       route.page !== 'satellites' &&
       route.page !== 'debris-sim'
@@ -351,21 +408,41 @@ export default function App() {
     controllerRef.current?.rotateSatelliteBy(dx, dy);
   }, []);
 
+  const handleTogglePlay = useCallback(() => {
+    setIsPlaying((prev) => {
+      if (prev) return false;
+      if (satelliteSpeed <= 0) {
+        setSatelliteSpeed(DEFAULT_SATELLITE_SPEED);
+      }
+      if (timeHoursRef.current >= CONJUNCTION_HOUR - 0.01) {
+        timeHoursRef.current = 0;
+        controllerRef.current?.setTimeHours(0);
+        setTimeHours(0);
+      }
+      lastClockTickMsRef.current = performance.now();
+      return true;
+    });
+  }, [satelliteSpeed]);
+
   const handleTimeChange = useCallback((nextHours: number) => {
-    controllerRef.current?.setTimeHours(nextHours);
-    setTimeHours(nextHours);
+    const clamped = clampHour(nextHours);
+    timeHoursRef.current = clamped;
+    controllerRef.current?.setTimeHours(clamped);
+    setTimeHours(clamped);
+    if (clamped >= CONJUNCTION_HOUR) {
+      setIsPlaying(false);
+    }
   }, []);
 
-  const handleSatelliteMove = useCallback(
-    (deltaHours: number) => {
-      const base = controllerRef.current ? controllerRef.current.getTimeHours() : timeHours;
-      let next = (base + deltaHours) % CONJUNCTION_HOUR;
-      if (next < 0) next += CONJUNCTION_HOUR;
-      controllerRef.current?.setTimeHours(next);
-      setTimeHours(next);
-    },
-    [timeHours]
-  );
+  const handleSatelliteMove = useCallback((deltaHours: number) => {
+    const next = clampHour(timeHoursRef.current + deltaHours);
+    timeHoursRef.current = next;
+    controllerRef.current?.setTimeHours(next);
+    setTimeHours(next);
+    if (next >= CONJUNCTION_HOUR) {
+      setIsPlaying(false);
+    }
+  }, []);
 
   const handleRequestSatelliteView = useCallback(() => {
     navigateTo('satellites');
@@ -380,10 +457,99 @@ export default function App() {
     }
   }, [debrisSimSpeed]);
 
+  const handleDebrisTogglePlay = useCallback(() => {
+    setDebrisSimPlaying((prev) => {
+      if (prev) return false;
+      if (debrisSimSpeed <= 0) {
+        setDebrisSimSpeed(1);
+      }
+      return true;
+    });
+  }, [debrisSimSpeed]);
+
   const handleScrubDebrisSim = useCallback((sec: number) => {
     setDebrisSimSec(sec);
     controllerRef.current?.setDebrisSimSec(sec);
   }, []);
+
+  const handleResetCdmDefaults = useCallback(() => {
+    setMissDistanceM(DEFAULT_MISS_DISTANCE_M);
+    setSigmaM(DEFAULT_UNCERTAINTY_M);
+    setPcRaw(DEFAULT_CDM_PC_RAW);
+    setRadarHour(DEFAULT_RADAR_HOUR);
+    setDeadlineHour(DEFAULT_DEADLINE_HOUR);
+    setFuelPct(DEFAULT_FUEL_PCT);
+    setFloodMapping(true);
+    setFloodHour(DEFAULT_FLOOD_HOUR);
+    setUpdatedPcConfirmed(false);
+    timeHoursRef.current = 0;
+    controllerRef.current?.setTimeHours(0);
+    setTimeHours(0);
+  }, []);
+
+  const handleDebrisMove = useCallback(() => {
+    setDebrisDecision('move');
+    setBurnPreview(true);
+    controllerRef.current?.resetDebrisSim();
+    setDebrisSimSec(0);
+    setDebrisSimPlaying(true);
+    if (debrisSimSpeed <= 0) setDebrisSimSpeed(1);
+    const floodNote = floodMapping
+      ? ` Flood-mapping pass at hour ${floodHour} may be affected.`
+      : '';
+    setDebrisDecisionMsg(
+      `Avoidance burn applied (illustrative): orbit raised so DEB-02 misses. Fuel remaining: ${fuelPct.toFixed(0)}%; one burn costs ~${ONE_BURN_LIFE_MONTHS} months of mission life.${floodNote}`
+    );
+  }, [debrisSimSpeed, floodHour, floodMapping, fuelPct]);
+
+  const handleDebrisWait = useCallback(() => {
+    const nextHour = clampHour(radarHour);
+    setDebrisDecision('wait');
+    setUpdatedPcConfirmed(false);
+    timeHoursRef.current = nextHour;
+    controllerRef.current?.setTimeHours(nextHour);
+    setTimeHours(nextHour);
+    setIsPlaying(false);
+    setDebrisSimPlaying(false);
+    setDebrisDecisionMsg(
+      `Clock advanced to radar hour ${nextHour}. Enter and confirm the updated official CDM Pc in Alerts before choosing Move or Stay.`
+    );
+  }, [radarHour]);
+
+  const handleDebrisStay = useCallback(() => {
+    const trimmed = pcRaw.trim();
+    const parsed = trimmed === '' ? NaN : Number(trimmed);
+    const valid = Number.isFinite(parsed) && parsed >= 0 && parsed <= 1;
+    if (!valid) {
+      setDebrisDecision('stay-miss');
+      setDebrisDecisionMsg('Check the Pc in Alerts first — invalid or empty Pc cannot be simulated.');
+      return;
+    }
+    const collided = Math.random() < parsed;
+    setDebrisDecision(collided ? 'stay-hit' : 'stay-miss');
+    setBurnPreview(false);
+    controllerRef.current?.resetDebrisSim();
+    setDebrisSimSec(0);
+    setDebrisSimPlaying(true);
+    if (debrisSimSpeed <= 0) setDebrisSimSpeed(1);
+    setDebrisDecisionMsg(
+      collided
+        ? `Random draw (Pc = ${parsed.toExponential(2)}): collision occurred (illustrative).`
+        : `Random draw (Pc = ${parsed.toExponential(2)}): no collision — debris missed. Click "Show worst case" to view the illustrative collision.`
+    );
+  }, [debrisSimSpeed, pcRaw]);
+
+  const handleShowWorstCase = useCallback(() => {
+    setDebrisDecision('stay-hit');
+    setBurnPreview(false);
+    controllerRef.current?.resetDebrisSim();
+    setDebrisSimSec(0);
+    setDebrisSimPlaying(true);
+    if (debrisSimSpeed <= 0) setDebrisSimSpeed(1);
+    setDebrisDecisionMsg(
+      'Showing worst-case illustration: DEB-02 intersects Meghna-Sat 1 at t = 5.2 s.'
+    );
+  }, [debrisSimSpeed]);
 
   const handleRegisterSpeedUpdater = useCallback((updater: SpeedOverlayUpdater | undefined) => {
     speedUpdaterRef.current = updater;
@@ -396,10 +562,14 @@ export default function App() {
         ? 'text-[var(--deb)]'
         : 'text-[var(--sun)]';
 
-  const parsedPc = parseFloat(pcRaw);
-  const pcFormatted = Number.isFinite(parsedPc) ? parsedPc.toExponential(1) : pcRaw;
-  const pcHigh = Number.isFinite(parsedPc) && parsedPc >= ACTION_PC_THRESHOLD;
+  const trimmedPcRaw = pcRaw.trim();
+  const parsedPc = trimmedPcRaw === '' ? NaN : Number(trimmedPcRaw);
+  const pcValid = Number.isFinite(parsedPc) && parsedPc >= 0 && parsedPc <= 1;
+  const pcFormatted = pcValid ? parsedPc.toExponential(1) : 'Check Pc';
+  const pcHigh = pcValid && parsedPc >= ACTION_PC_THRESHOLD;
   const hoursRemaining = Math.max(0, CONJUNCTION_HOUR - timeHours);
+  const effectiveSigmaM = computeEffectiveUncertaintyM(sigmaM, timeHours, radarHour);
+  const radarReducedSigma = effectiveSigmaM !== Math.round(sigmaM);
 
   const assumptionsCard = (
     <div
@@ -428,7 +598,8 @@ export default function App() {
     </div>
   );
 
-  const hideScene = route.page === 'homepage' || route.page === 'dashboard';
+  const hideScene =
+    route.page === 'homepage' || route.page === 'dashboard' || route.page === 'alerts';
 
   return (
     <div
@@ -495,7 +666,11 @@ export default function App() {
           title={uiHidden ? 'Show UI' : 'Hide UI'}
           onClick={() => setUiHidden((h) => !h)}
           className={`fixed right-3.5 sm:right-5 z-[45] inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-[opacity,transform,background-color,border-color,color] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-            route.page === 'tracking' ? 'top-[62px] lg:top-[122px]' : 'top-[62px] lg:top-[76px]'
+            route.page === 'tracking'
+              ? 'top-[62px] lg:top-[122px]'
+              : route.page === 'analytics'
+                ? 'top-[132px]'
+                : 'top-[62px] lg:top-[76px]'
           } ${
             uiHidden
               ? 'border-white/20 bg-[#070516]/45 text-white/75 backdrop-blur-md opacity-70 hover:opacity-100 hover:bg-[#070516]/80 hover:border-[#a855f7]/60 hover:text-white'
@@ -560,83 +735,144 @@ export default function App() {
         {route.page === 'dashboard' && (
           <div
             data-testid="dashboard-screen"
-            className="flex h-full w-full items-center justify-center overflow-hidden pb-6 pt-2 lg:py-8"
+            className="flex h-full w-full items-center justify-center overflow-auto pb-6 pt-2 lg:py-8"
           >
-            <div className="pointer-events-auto grid w-full max-w-[1040px] grid-cols-2 sm:grid-cols-3 gap-3 sm:gap-5 lg:gap-6">
-              <div
-                data-ui-panel
-                data-testid="kpi-pc"
-                className="og-panel-enter og-stagger-1 flex min-h-[clamp(6.4rem,17svh,11rem)] flex-col items-center justify-center rounded-2xl border border-[var(--line)]/50 bg-[var(--panel-solid)] px-4 py-4 text-center sm:px-6 sm:py-6 lg:px-8 lg:py-8"
-              >
-                <p className="text-[clamp(0.75rem,1.25vw,1rem)] text-[var(--dim)]">Current Pc</p>
-                <p
-                  className={`mt-1.5 font-mono-num text-[clamp(1.2rem,2.3vw,2.05rem)] font-bold leading-tight ${
-                    pcHigh ? 'text-[var(--deb)]' : 'text-[var(--sat)]'
-                  }`}
+            <div className="pointer-events-auto flex w-full max-w-[1040px] flex-col gap-3 sm:gap-5">
+              <div className="grid w-full grid-cols-2 sm:grid-cols-3 gap-3 sm:gap-5 lg:gap-6">
+                <div
+                  data-ui-panel
+                  data-testid="kpi-pc"
+                  className="og-panel-enter og-stagger-1 flex min-h-[clamp(6.2rem,16svh,10.5rem)] flex-col items-center justify-center rounded-2xl border border-[var(--line)]/50 bg-[var(--panel-solid)] px-4 py-4 text-center sm:px-6 sm:py-6 lg:px-8 lg:py-8"
                 >
-                  {pcFormatted}
-                </p>
-              </div>
+                  <p className="text-[clamp(0.75rem,1.25vw,1rem)] text-[var(--dim)]">Current Pc</p>
+                  <p
+                    className={`mt-1.5 font-mono-num text-[clamp(1.2rem,2.3vw,2.05rem)] font-bold leading-tight ${
+                      !pcValid ? 'text-[var(--sun)]' : pcHigh ? 'text-[var(--deb)]' : 'text-[var(--sat)]'
+                    }`}
+                  >
+                    {pcFormatted}
+                  </p>
+                </div>
 
-              <div
-                data-ui-panel
-                data-testid="kpi-miss"
-                className="og-panel-enter og-stagger-2 flex min-h-[clamp(6.4rem,17svh,11rem)] flex-col items-center justify-center rounded-2xl border border-[var(--line)]/50 bg-[var(--panel-solid)] px-4 py-4 text-center sm:px-6 sm:py-6 lg:px-8 lg:py-8"
-              >
-                <p className="text-[clamp(0.75rem,1.25vw,1rem)] text-[var(--dim)]">Miss distance</p>
-                <p className="mt-1.5 font-mono-num text-[clamp(1.2rem,2.3vw,2.05rem)] font-bold leading-tight text-[var(--ink)]">
-                  420 m
-                </p>
-              </div>
-
-              <div
-                data-ui-panel
-                data-testid="kpi-sigma"
-                className="og-panel-enter og-stagger-3 flex min-h-[clamp(6.4rem,17svh,11rem)] flex-col items-center justify-center rounded-2xl border border-[var(--line)]/50 bg-[var(--panel-solid)] px-4 py-4 text-center sm:px-6 sm:py-6 lg:px-8 lg:py-8"
-              >
-                <p className="text-[clamp(0.75rem,1.25vw,1rem)] text-[var(--dim)]">Uncertainty (1σ)</p>
-                <p className="mt-1.5 font-mono-num text-[clamp(1.2rem,2.3vw,2.05rem)] font-bold leading-tight text-[var(--ink)]">
-                  ±650 m
-                </p>
-              </div>
-
-              <div
-                data-ui-panel
-                data-testid="kpi-hours"
-                className="og-panel-enter og-stagger-4 flex min-h-[clamp(6.4rem,17svh,11rem)] flex-col items-center justify-center rounded-2xl border border-[var(--line)]/50 bg-[var(--panel-solid)] px-4 py-4 text-center sm:px-6 sm:py-6 lg:px-8 lg:py-8"
-              >
-                <p className="text-[clamp(0.75rem,1.25vw,1rem)] text-[var(--dim)]">Closest approach</p>
-                <p className="mt-1.5 font-mono-num text-[clamp(1.2rem,2.3vw,2.05rem)] font-bold leading-tight text-[var(--sun)]">
-                  26 hours
-                </p>
-              </div>
-
-              <div
-                data-ui-panel
-                data-testid="kpi-deadline"
-                className="og-panel-enter og-stagger-5 flex min-h-[clamp(6.4rem,17svh,11rem)] flex-col items-center justify-center rounded-2xl border border-[var(--line)]/50 bg-[var(--panel-solid)] px-4 py-4 text-center sm:px-6 sm:py-6 lg:px-8 lg:py-8"
-              >
-                <p className="text-[clamp(0.75rem,1.25vw,1rem)] text-[var(--dim)]">Upload deadline</p>
-                <p className="mt-1.5 font-mono-num text-[clamp(1.2rem,2.3vw,2.05rem)] font-bold leading-tight text-[var(--ink)]">
-                  Hour {deadlineHour}
-                </p>
-              </div>
-
-              <div
-                data-ui-panel
-                data-testid="kpi-verdict"
-                className="og-panel-enter og-stagger-6 flex min-h-[clamp(6.4rem,17svh,11rem)] flex-col items-center justify-center rounded-2xl border border-[var(--line)]/50 bg-[var(--panel-solid)] px-4 py-4 text-center sm:px-6 sm:py-6 lg:px-8 lg:py-8"
-              >
-                <p className="text-[clamp(0.75rem,1.25vw,1rem)] text-[var(--dim)]">Verdict</p>
-                <p
-                  data-testid="dashboard-verdict"
-                  className={`mt-1.5 text-[clamp(1.05rem,2.05vw,1.85rem)] font-bold leading-tight ${verdictColor}`}
+                <div
+                  data-ui-panel
+                  data-testid="kpi-miss"
+                  className="og-panel-enter og-stagger-2 flex min-h-[clamp(6.2rem,16svh,10.5rem)] flex-col items-center justify-center rounded-2xl border border-[var(--line)]/50 bg-[var(--panel-solid)] px-4 py-4 text-center sm:px-6 sm:py-6 lg:px-8 lg:py-8"
                 >
-                  {decision.verdict}
+                  <p className="text-[clamp(0.75rem,1.25vw,1rem)] text-[var(--dim)]">Miss distance</p>
+                  <p className="mt-1.5 font-mono-num text-[clamp(1.2rem,2.3vw,2.05rem)] font-bold leading-tight text-[var(--ink)]">
+                    {missDistanceM} m
+                  </p>
+                </div>
+
+                <div
+                  data-ui-panel
+                  data-testid="kpi-sigma"
+                  className="og-panel-enter og-stagger-3 flex min-h-[clamp(6.2rem,16svh,10.5rem)] flex-col items-center justify-center rounded-2xl border border-[var(--line)]/50 bg-[var(--panel-solid)] px-4 py-4 text-center sm:px-6 sm:py-6 lg:px-8 lg:py-8"
+                >
+                  <p className="text-[clamp(0.75rem,1.25vw,1rem)] text-[var(--dim)]">Uncertainty (1σ)</p>
+                  <p className="mt-1.5 font-mono-num text-[clamp(1.2rem,2.3vw,2.05rem)] font-bold leading-tight text-[var(--ink)]">
+                    ±{effectiveSigmaM} m
+                  </p>
+                  {radarReducedSigma && (
+                    <p
+                      data-testid="kpi-sigma-note"
+                      className="mt-1 text-[10.5px] font-medium text-[var(--dim)] font-mono-num"
+                    >
+                      post-radar (base ±{sigmaM} m)
+                    </p>
+                  )}
+                </div>
+
+                <div
+                  data-ui-panel
+                  data-testid="kpi-hours"
+                  className="og-panel-enter og-stagger-4 flex min-h-[clamp(6.2rem,16svh,10.5rem)] flex-col items-center justify-center rounded-2xl border border-[var(--line)]/50 bg-[var(--panel-solid)] px-4 py-4 text-center sm:px-6 sm:py-6 lg:px-8 lg:py-8"
+                >
+                  <p className="text-[clamp(0.75rem,1.25vw,1rem)] text-[var(--dim)]">Closest approach</p>
+                  <p className="mt-1.5 font-mono-num text-[clamp(1.2rem,2.3vw,2.05rem)] font-bold leading-tight text-[var(--sun)]">
+                    {hoursRemaining.toFixed(1)} hours
+                  </p>
+                </div>
+
+                <div
+                  data-ui-panel
+                  data-testid="kpi-deadline"
+                  className="og-panel-enter og-stagger-5 flex min-h-[clamp(6.2rem,16svh,10.5rem)] flex-col items-center justify-center rounded-2xl border border-[var(--line)]/50 bg-[var(--panel-solid)] px-4 py-4 text-center sm:px-6 sm:py-6 lg:px-8 lg:py-8"
+                >
+                  <p className="text-[clamp(0.75rem,1.25vw,1rem)] text-[var(--dim)]">Upload deadline</p>
+                  <p className="mt-1.5 font-mono-num text-[clamp(1.2rem,2.3vw,2.05rem)] font-bold leading-tight text-[var(--ink)]">
+                    Hour {deadlineHour}
+                  </p>
+                </div>
+
+                <div
+                  data-ui-panel
+                  data-testid="kpi-verdict"
+                  className="og-panel-enter og-stagger-6 flex min-h-[clamp(6.2rem,16svh,10.5rem)] flex-col items-center justify-center rounded-2xl border border-[var(--line)]/50 bg-[var(--panel-solid)] px-4 py-4 text-center sm:px-6 sm:py-6 lg:px-8 lg:py-8"
+                >
+                  <p className="text-[clamp(0.75rem,1.25vw,1rem)] text-[var(--dim)]">Verdict</p>
+                  <p
+                    data-testid="dashboard-verdict"
+                    className={`mt-1.5 text-[clamp(1.05rem,2.05vw,1.85rem)] font-bold leading-tight ${verdictColor}`}
+                  >
+                    {decision.verdict}
+                  </p>
+                </div>
+              </div>
+
+              <div
+                data-ui-panel
+                data-testid="dashboard-reason-banner"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--line)]/50 bg-[var(--panel-solid)] px-5 py-3.5"
+              >
+                <p data-testid="dashboard-reason" className="text-xs sm:text-sm text-[var(--ink)]">
+                  <span className="font-semibold text-[var(--dim)]">Reason: </span>
+                  {decision.reason}
                 </p>
+                <button
+                  type="button"
+                  onClick={() => navigateTo('alerts')}
+                  className="shrink-0 rounded-full border border-[#7a00b8]/60 bg-[#0e0926] px-3.5 py-1.5 text-xs font-semibold text-[#d688ff] transition-colors hover:border-[#ff0055] hover:text-white cursor-pointer"
+                >
+                  Open Alerts →
+                </button>
               </div>
             </div>
           </div>
+        )}
+
+        {/* PAGE: Alerts & Decision Console */}
+        {route.page === 'alerts' && (
+          <DecisionSection
+            missDistanceM={missDistanceM}
+            sigmaM={sigmaM}
+            pcRaw={pcRaw}
+            radarHour={radarHour}
+            deadlineHour={deadlineHour}
+            currentHour={timeHours}
+            fuelPct={fuelPct}
+            floodMapping={floodMapping}
+            floodHour={floodHour}
+            updatedPcConfirmed={updatedPcConfirmed}
+            decision={decision}
+            onMissChange={setMissDistanceM}
+            onSigmaChange={setSigmaM}
+            onPcRawChange={(next) => {
+              setPcRaw(next);
+              setUpdatedPcConfirmed(false);
+            }}
+            onRadarHourChange={(h) => setRadarHour(clampHour(h))}
+            onDeadlineHourChange={(h) => setDeadlineHour(clampHour(h))}
+            onCurrentHourChange={handleTimeChange}
+            onFuelPctChange={setFuelPct}
+            onFloodMappingChange={setFloodMapping}
+            onFloodHourChange={(h) => setFloodHour(clampHour(h))}
+            onConfirmUpdatedPc={() => setUpdatedPcConfirmed(true)}
+            onResetDefaults={handleResetCdmDefaults}
+            onOpenDebrisSim={() => navigateTo('debris-sim')}
+            onOpenTracking={() => navigateTo('tracking')}
+          />
         )}
 
         {/* PAGE 3: Satellites (Onboard Chase POV with ego-motion cues) */}
@@ -647,7 +883,7 @@ export default function App() {
             timeHours={timeHours}
             burnPreview={burnPreview}
             isPlaying={isPlaying}
-            onTogglePlay={() => setIsPlaying((p) => !p)}
+            onTogglePlay={handleTogglePlay}
             satelliteSpeed={satelliteSpeed}
             onSpeedChange={handleSpeedChange}
             onToggleBurn={() => setBurnPreview((b) => !b)}
@@ -690,7 +926,7 @@ export default function App() {
                 burnPreview={burnPreview}
                 onToggleBurn={() => setBurnPreview((b) => !b)}
                 isPlaying={isPlaying}
-                onTogglePlay={() => setIsPlaying((p) => !p)}
+                onTogglePlay={handleTogglePlay}
                 satelliteSpeed={satelliteSpeed}
                 onSpeedChange={handleSpeedChange}
                 timeHours={timeHours}
@@ -714,7 +950,7 @@ export default function App() {
           </section>
         )}
 
-        {/* PAGE 3: Debris Simulation (Earth, satellite & debris only; Visionary View; Check Speed; timeline scrubber) */}
+        {/* PAGE 3: Debris Simulation */}
         {route.page === 'debris-sim' && (
           <DebrisSimPage
             simSec={debrisSimSec}
@@ -722,10 +958,22 @@ export default function App() {
             isPlaying={debrisSimPlaying}
             visionaryMode={visionaryMode}
             speedCheckMode={speedCheckMode}
+            decisionMode={debrisDecision}
+            decisionMessage={debrisDecisionMsg}
+            radarHour={radarHour}
+            fuelPct={fuelPct}
+            floodMapping={floodMapping}
+            floodHour={floodHour}
+            pcRaw={pcRaw}
+            onDecisionMove={handleDebrisMove}
+            onDecisionWait={handleDebrisWait}
+            onDecisionStay={handleDebrisStay}
+            onShowWorstCase={handleShowWorstCase}
+            onOpenAlerts={() => navigateTo('alerts')}
             onToggleVisionary={() => setVisionaryMode((v) => !v)}
             onToggleSpeedCheck={() => setSpeedCheckMode((s) => !s)}
             onRegisterSpeedUpdater={handleRegisterSpeedUpdater}
-            onTogglePlay={() => setDebrisSimPlaying((p) => !p)}
+            onTogglePlay={handleDebrisTogglePlay}
             onSpeedChange={(spd) => {
               setDebrisSimSpeed(spd);
               if (spd > 0) setDebrisSimPlaying(true);

@@ -12,12 +12,25 @@ export const ACTION_PC_THRESHOLD = 1e-4;
 export const COMBINED_RADIUS_SQ = 100; // 10 m combined collision radius squared (illustration)
 export const CONJUNCTION_HOUR = 26;
 export const MIN_RADAR_DEADLINE_BUFFER_HOURS = 2;
+export const DEFAULT_MISS_DISTANCE_M = 420;
+export const DEFAULT_UNCERTAINTY_M = 650;
+export const DEFAULT_CDM_PC_RAW = '0.00085';
+export const DEFAULT_RADAR_HOUR = 5;
+export const DEFAULT_DEADLINE_HOUR = 14;
+export const DEFAULT_FUEL_PCT = 18;
+export const ONE_BURN_LIFE_MONTHS = 2;
 export const DEFAULT_FLOOD_HOUR = 18;
+export const DEFAULT_SATELLITE_SPEED = 0.14;
 export const EARTH_RADIUS = 1.0;
 export const BASE_ORBIT_RADIUS = 1.32;
 export const BURN_ORBIT_RADIUS = 1.44;
 export const SAT_PERIOD_HOURS = 1.59;
 export const DEB_PERIOD_HOURS = 1.62;
+
+export function clampHour(hour: number): number {
+  if (!Number.isFinite(hour)) return 0;
+  return Math.max(0, Math.min(CONJUNCTION_HOUR, hour));
+}
 
 /**
  * Converts geographic longitude/latitude (degrees) to Cartesian coordinates
@@ -96,6 +109,76 @@ export function estimateCollisionProbability(missDistanceM: number, sigmaM: numb
   };
 }
 
+export function formatHitsPerTenThousand(pc: number): string {
+  const safePc = Number.isFinite(pc) ? Math.max(0, Math.min(1, pc)) : 0;
+  const hits = Math.round(safePc * 10000);
+  if (hits < 1) {
+    return 'Fewer than 1 of 10,000';
+  }
+  return `About ${hits.toLocaleString()} of 10,000`;
+}
+
+export const MIN_ENCOUNTER_SEPARATION = 1.15;
+
+export interface EncounterOverlapState {
+  overlapStrength: number; // 0..1 intensity of invisible uncertainty-shell overlap
+  debrisShellRadius: number; // 1-sigma translucent radius around debris
+  satShellRadius: number; // translucent radius around Meghna-Sat 1
+  minPhysicalSeparation: number; // guaranteed core-to-core clearance (no physical collision)
+  targetCenterGap: number; // target separation between centers (always >= minPhysicalSeparation)
+  uncertaintyExceedsMiss: boolean;
+}
+
+/**
+ * Models invisible uncertainty-shell overlap for the Data & Analytics 3D encounter view.
+ * When uncertainty (1σ) exceeds miss distance, collision probability and translucent shell
+ * overlap ("invisible touch") increase smoothly while physical cores stay safely separated.
+ */
+export function computeEncounterOverlapState(
+  missDistanceM: number,
+  sigmaM: number
+): EncounterOverlapState {
+  const safeMiss = Math.max(0, Number.isFinite(missDistanceM) ? missDistanceM : 0);
+  const safeSigma = Math.max(1, Number.isFinite(sigmaM) ? sigmaM : 1);
+
+  const overlapStrength = Math.max(
+    0,
+    Math.min(1, (safeSigma - safeMiss * 0.45) / (safeSigma + safeMiss * 0.45))
+  );
+
+  // Larger uncertainty expands both translucent envelopes so they enter each other whenever sigma > miss
+  const debrisShellRadius = Math.max(0.2, Math.min(2.25, safeSigma / 620));
+  const satShellRadius = Math.max(0.26, Math.min(1.55, debrisShellRadius * 0.78));
+
+  // Center gap shrinks as miss shrinks, but NEVER drops below physical mesh clearance
+  const rawGap = MIN_ENCOUNTER_SEPARATION + (safeMiss / 1400) * 1.35;
+  const targetCenterGap = Math.max(MIN_ENCOUNTER_SEPARATION, rawGap);
+
+  return {
+    overlapStrength,
+    debrisShellRadius,
+    satShellRadius,
+    minPhysicalSeparation: MIN_ENCOUNTER_SEPARATION,
+    targetCenterGap,
+    uncertaintyExceedsMiss: safeSigma > safeMiss,
+  };
+}
+
+/**
+ * Computes effective 1-sigma uncertainty (m). Uses sigmaM (default 650 m) before the
+ * radar update arrives and shrinks to 60% once currentHour reaches radarHour.
+ */
+export function computeEffectiveUncertaintyM(
+  sigmaM: number,
+  currentHour: number,
+  radarHour: number
+): number {
+  const safeSigma = Math.max(1, Number.isFinite(sigmaM) ? sigmaM : DEFAULT_UNCERTAINTY_M);
+  const safeHour = clampHour(currentHour);
+  const safeRadar = clampHour(radarHour);
+  return Math.round(safeHour < safeRadar ? safeSigma : safeSigma * 0.6);
+}
+
 export type VerdictKey = 'invalid' | 'stay' | 'wait' | 'move' | 'escalate';
 
 export interface DecisionInput {
@@ -104,6 +187,9 @@ export interface DecisionInput {
   deadlineHour: number;
   currentHour: number;
   floodMapping: boolean;
+  floodHour?: number;
+  fuelPct?: number;
+  updatedPcConfirmed?: boolean;
 }
 
 export interface DecisionCheck {
@@ -118,22 +204,38 @@ export interface DecisionResult {
   reason: string;
   checks: DecisionCheck[];
   valid: boolean;
+  needsPostRadarPc: boolean;
 }
 
 export function evaluateDecision(input: DecisionInput): DecisionResult {
-  const pc = parseFloat(input.pcRaw);
-  const radar = Number.isFinite(input.radarHour) ? input.radarHour : 0;
-  const deadline = Number.isFinite(input.deadlineHour) ? input.deadlineHour : 0;
-  const t = input.currentHour;
+  const trimmed = input.pcRaw.trim();
+  const pc = trimmed === '' ? NaN : Number(trimmed);
+  const radar = clampHour(input.radarHour);
+  const deadline = clampHour(input.deadlineHour);
+  const t = clampHour(input.currentHour);
   const flood = input.floodMapping;
+  const floodHour = clampHour(input.floodHour ?? DEFAULT_FLOOD_HOUR);
+  const fuelPct = Number.isFinite(input.fuelPct)
+    ? Math.max(0, Math.min(100, input.fuelPct as number))
+    : DEFAULT_FUEL_PCT;
+  const updatedPcConfirmed = Boolean(input.updatedPcConfirmed);
+  const afterRadar = t >= radar;
+  const needsPostRadarPc = afterRadar && !updatedPcConfirmed;
 
   if (!Number.isFinite(pc) || pc < 0 || pc > 1) {
     return {
       key: 'invalid',
       verdict: 'Check the Pc',
-      reason: 'Enter a number from 0 to 1.',
-      checks: [],
+      reason: 'Enter a valid collision probability between 0 and 1 from the CDM.',
+      checks: [
+        {
+          label: 'Risk',
+          detail: 'Pc is empty or outside 0 to 1 — cannot evaluate safely.',
+          tone: 'alert',
+        },
+      ],
       valid: false,
+      needsPostRadarPc,
     };
   }
 
@@ -141,48 +243,72 @@ export function evaluateDecision(input: DecisionInput): DecisionResult {
   const windowOpen = t <= deadline;
   const roomToWait = deadline - radar >= MIN_RADAR_DEADLINE_BUFFER_HOURS;
   const canWaitForRadar = t < radar && roomToWait;
+  const fuelExhausted = fuelPct <= 0;
+  const fuelLow = fuelPct <= 25;
 
   const checks: DecisionCheck[] = [
     {
       label: 'Risk',
       detail: highRisk
-        ? `Pc (${pc.toExponential(1)}) is at or above 10⁻⁴ threshold`
-        : `Pc (${pc.toExponential(1)}) is below 10⁻⁴ threshold`,
+        ? `Official CDM Pc (${pc.toExponential(1)}) is at or above 10⁻⁴ threshold`
+        : `Official CDM Pc (${pc.toExponential(1)}) is below 10⁻⁴ threshold`,
       tone: highRisk ? 'alert' : 'ok',
     },
     {
       label: 'Time',
       detail: windowOpen
-        ? `Burn upload window is open (${Math.max(0, deadline - t).toFixed(1)} h left)`
-        : 'Burn upload window is closed',
+        ? `Burn upload window is open (${Math.max(0, deadline - t).toFixed(1)} h left before hour ${deadline})`
+        : `Burn upload window closed at hour ${deadline}`,
       tone: windowOpen ? 'ok' : 'alert',
     },
     {
       label: 'Radar',
-      detail:
-        t >= radar
-          ? `Fresh radar update has arrived (hour ${radar})`
-          : roomToWait
-            ? `Update at hour ${radar} leaves ${(deadline - radar).toFixed(1)} h before deadline`
-            : `Update at hour ${radar} comes too late to wait for`,
-      tone: t >= radar ? 'ok' : roomToWait ? 'warn' : 'alert',
+      detail: afterRadar
+        ? needsPostRadarPc
+          ? `Hour ${radar} radar pass arrived — enter and confirm updated Pc`
+          : `Fresh radar update applied (hour ${radar})`
+        : roomToWait
+          ? `Update at hour ${radar} leaves ${(deadline - radar).toFixed(1)} h before deadline`
+          : `Update at hour ${radar} comes too late to wait for`,
+      tone: afterRadar ? (needsPostRadarPc ? 'warn' : 'ok') : roomToWait ? 'warn' : 'alert',
+    },
+    {
+      label: 'Fuel',
+      detail: fuelExhausted
+        ? 'No fuel remaining (0%) — avoidance burn unavailable'
+        : fuelLow
+          ? `${fuelPct.toFixed(0)}% remaining (low) — one burn costs ~${ONE_BURN_LIFE_MONTHS} months of mission life`
+          : `${fuelPct.toFixed(0)}% remaining — one burn costs ~${ONE_BURN_LIFE_MONTHS} months of mission life`,
+      tone: fuelExhausted ? 'alert' : fuelLow ? 'warn' : 'ok',
     },
     {
       label: 'Mission',
       detail: flood
-        ? `Flood mapping at hour ${DEFAULT_FLOOD_HOUR} may be affected by a burn`
+        ? `Flood mapping at hour ${floodHour} may be affected by a burn`
         : 'No scheduled mapping conflict',
       tone: flood ? 'warn' : 'neutral',
     },
   ];
 
+  if (needsPostRadarPc && windowOpen) {
+    return {
+      key: 'wait',
+      verdict: 'Wait for radar',
+      reason: `Hour ${radar} radar has passed. Enter and confirm the updated CDM Pc before making a final Move or Stay decision.`,
+      checks,
+      valid: true,
+      needsPostRadarPc: true,
+    };
+  }
+
   if (!highRisk) {
     return {
       key: 'stay',
       verdict: 'Stay',
-      reason: 'Risk is below the threshold. Keep watching for new conjunction messages.',
+      reason: 'Official CDM Pc is below the 10⁻⁴ threshold. Keep monitoring for new conjunction messages.',
       checks,
       valid: true,
+      needsPostRadarPc,
     };
   }
 
@@ -193,6 +319,18 @@ export function evaluateDecision(input: DecisionInput): DecisionResult {
       reason: 'Risk is high and the planned upload deadline has passed. Notify flight operations immediately.',
       checks,
       valid: true,
+      needsPostRadarPc,
+    };
+  }
+
+  if (fuelExhausted) {
+    return {
+      key: 'escalate',
+      verdict: 'Escalate now',
+      reason: 'Risk is high, but fuel is exhausted (0%). Notify flight operations immediately.',
+      checks,
+      valid: true,
+      needsPostRadarPc,
     };
   }
 
@@ -203,15 +341,17 @@ export function evaluateDecision(input: DecisionInput): DecisionResult {
       reason: `Check again at hour ${radar}. At least ${MIN_RADAR_DEADLINE_BUFFER_HOURS} hours remain to upload before hour ${deadline}.`,
       checks,
       valid: true,
+      needsPostRadarPc,
     };
   }
 
   return {
     key: 'move',
     verdict: 'Move',
-    reason: `Upload the avoidance burn before hour ${deadline}.${flood ? ' Warn the flood mapping team.' : ''}`,
+    reason: `Upload the avoidance burn before hour ${deadline} (~${ONE_BURN_LIFE_MONTHS} months of mission life).${flood ? ` Warn the flood mapping team (hour ${floodHour}).` : ''}`,
     checks,
     valid: true,
+    needsPostRadarPc,
   };
 }
 
@@ -239,13 +379,16 @@ export interface TimelineMark {
   pct: number;
 }
 
-export function buildTimelineMarks(radarHour: number, deadlineHour: number): TimelineMark[] {
-  const clampHour = (h: number) => Math.max(0, Math.min(CONJUNCTION_HOUR, h));
+export function buildTimelineMarks(
+  radarHour: number,
+  deadlineHour: number,
+  floodHour = DEFAULT_FLOOD_HOUR
+): TimelineMark[] {
   return [
     { hour: 0, label: 'Alert', pct: 0 },
     { hour: clampHour(radarHour), label: 'Radar', pct: (clampHour(radarHour) / CONJUNCTION_HOUR) * 100 },
     { hour: clampHour(deadlineHour), label: 'Upload deadline', pct: (clampHour(deadlineHour) / CONJUNCTION_HOUR) * 100 },
-    { hour: DEFAULT_FLOOD_HOUR, label: 'Flood mapping', pct: (DEFAULT_FLOOD_HOUR / CONJUNCTION_HOUR) * 100 },
+    { hour: clampHour(floodHour), label: 'Flood mapping', pct: (clampHour(floodHour) / CONJUNCTION_HOUR) * 100 },
     { hour: CONJUNCTION_HOUR, label: 'Closest approach', pct: 100 },
   ];
 }
@@ -305,6 +448,7 @@ export function formatSpeedLabel(speed: number): string {
 
 export type AppPage =
   | 'homepage'
+  | 'alerts'
   | 'dashboard'
   | 'satellites'
   | 'tracking'
@@ -321,6 +465,8 @@ export interface ParsedRoute {
 export function parseHashRoute(hash: string): ParsedRoute {
   const cleaned = hash.replace(/^#\/?/, '').trim().toLowerCase();
   switch (cleaned) {
+    case 'alerts':
+      return { page: 'alerts', nav: 'alerts' };
     case 'dashboard':
       return { page: 'dashboard', nav: 'dashboard' };
     case 'satellites':
@@ -345,6 +491,8 @@ export function routeToHash(nav: NavTarget): string {
   switch (nav) {
     case 'homepage':
       return '#/team';
+    case 'alerts':
+      return '#/alerts';
     case 'dashboard':
       return '#/dashboard';
     case 'satellites':
@@ -362,7 +510,9 @@ export function routeToHash(nav: NavTarget): string {
  * Returns 1 when Pc is valid and at or above the 10^-4 action threshold, otherwise 0.
  */
 export function getAlertBadgeCount(pcRaw: string): number {
-  const pc = parseFloat(pcRaw);
+  const trimmed = pcRaw.trim();
+  if (trimmed === '') return 0;
+  const pc = Number(trimmed);
   if (!Number.isFinite(pc) || pc < 0 || pc > 1) return 0;
   return pc >= ACTION_PC_THRESHOLD ? 1 : 0;
 }

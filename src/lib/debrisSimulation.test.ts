@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEBRIS_SIM_ITEMS,
+  LEO_ORBITAL_SPEED_MAX_KMS,
   SAT_COLLAPSE_SEC,
   SIM_ATMOSPHERE_RADIUS,
   SIM_TOTAL_DURATION_SEC,
@@ -12,9 +13,9 @@ import {
   getSimSatellitePos,
   len3,
 } from './debrisSimulation';
-import { BASE_ORBIT_RADIUS } from './orbital';
+import { BASE_ORBIT_RADIUS, BURN_ORBIT_RADIUS } from './orbital';
 
-test('Debris simulation defines 7 debris pieces with 1 satellite hit and 6 flyby misses', () => {
+test('Debris simulation defines 7 debris pieces with 1 conjunction object and 6 flyby misses', () => {
   assert.equal(DEBRIS_SIM_ITEMS.length, 7);
   const hits = DEBRIS_SIM_ITEMS.filter((d) => d.hitsSatellite);
   const misses = DEBRIS_SIM_ITEMS.filter((d) => !d.hitsSatellite);
@@ -37,7 +38,7 @@ test('Zero debris hit Earth — all 7 stay safely above the atmosphere boundary 
   }
 });
 
-test('Only DEB-02 intersects Meghna-Sat 1 exactly and all 6 other fragments miss clearly', () => {
+test('DEB-02 intersects unburned Meghna-Sat 1 and clearly misses when orbit is raised (Move)', () => {
   for (const item of DEBRIS_SIM_ITEMS) {
     if (item.hitsSatellite && item.satHitSec !== null) {
       const satPos = getSimSatellitePos(item.satHitSec);
@@ -48,7 +49,12 @@ test('Only DEB-02 intersects Meghna-Sat 1 exactly and all 6 other fragments miss
       );
       assert.ok(
         dist3(satPos, debPos) < 1e-5,
-        `${item.id} must intersect Meghna-Sat 1 precisely at satHitSec=${item.satHitSec}`
+        `${item.id} must intersect unburned Meghna-Sat 1 precisely at satHitSec=${item.satHitSec}`
+      );
+      const movedSatPos = getSimSatellitePos(item.satHitSec, BURN_ORBIT_RADIUS);
+      assert.ok(
+        dist3(movedSatPos, debPos) > 0.1,
+        'Avoidance burn raises orbit so DEB-02 clearly misses'
       );
     } else {
       let minDist = Infinity;
@@ -76,24 +82,21 @@ test('evaluateDebrisSnapshot transitions cleanly into impacted_sat at SAT_COLLAP
   assert.ok(postSat.satHitAge >= 0.34);
 });
 
-test('computeDebrisSpeedTelemetry reports LEO velocities and impact Δv loss for DEB-02', () => {
-  const hitter = DEBRIS_SIM_ITEMS.find((d) => d.hitsSatellite)!;
-  const misser = DEBRIS_SIM_ITEMS.find((d) => !d.hitsSatellite)!;
-
-  const pre = computeDebrisSpeedTelemetry(hitter, 1.0);
-  assert.equal(pre.impactOccurred, false);
-  assert.equal(pre.deltaVLossKms, 0);
-  assert.ok(pre.currentSpeedKms >= 12.0 && pre.currentSpeedKms <= 14.0);
-  assert.equal(pre.currentSpeedKmh, Math.round(pre.currentSpeedKms * 3600));
-
-  const post = computeDebrisSpeedTelemetry(hitter, SAT_COLLAPSE_SEC + 1.5);
-  assert.equal(post.impactOccurred, true);
-  assert.ok(post.deltaVLossKms > 3.5);
-  assert.ok(post.currentSpeedKms < post.preImpactSpeedKms);
-  assert.ok(Math.abs(post.currentSpeedKms - (post.postImpactSpeedKms ?? 0)) < 0.05);
-
-  const flyby = computeDebrisSpeedTelemetry(misser, 4.1);
-  assert.equal(flyby.impactOccurred, false);
-  assert.equal(flyby.postImpactSpeedKms, null);
-  assert.ok(flyby.currentSpeedKms >= 7.5 && flyby.currentSpeedKms <= 14.5);
+test('computeDebrisSpeedTelemetry stays at or below realistic LEO speed (7.6 km/s) without invented post-impact speed', () => {
+  for (const item of DEBRIS_SIM_ITEMS) {
+    assert.ok(item.baseSpeedKms <= LEO_ORBITAL_SPEED_MAX_KMS);
+    assert.equal('postImpactSpeedKms' in item, false);
+    assert.equal('deltaVLossKms' in item, false);
+    for (let t = 0; t <= SIM_TOTAL_DURATION_SEC; t += 1.2) {
+      const tel = computeDebrisSpeedTelemetry(item, t);
+      assert.ok(
+        tel.currentSpeedKms <= LEO_ORBITAL_SPEED_MAX_KMS,
+        `${item.id} speed ${tel.currentSpeedKms} exceeds ${LEO_ORBITAL_SPEED_MAX_KMS} km/s`
+      );
+      assert.equal(tel.currentSpeedKmh, Math.round(tel.currentSpeedKms * 3600));
+      assert.equal('postImpactSpeedKms' in tel, false);
+      assert.equal('deltaVLossKms' in tel, false);
+      assert.equal('preImpactSpeedKms' in tel, false);
+    }
+  }
 });

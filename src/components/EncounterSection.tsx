@@ -1,6 +1,10 @@
 import { useState } from 'react';
 import { ArrowDown, ChevronDown, ChevronUp, Minus, Plus, RotateCcw } from 'lucide-react';
-import { estimateCollisionProbability } from '../lib/orbital';
+import {
+  computeEncounterOverlapState,
+  estimateCollisionProbability,
+  formatHitsPerTenThousand,
+} from '../lib/orbital';
 import { AnalyticsCharts } from './AnalyticsCharts';
 import { ScrollUpButton } from './ScrollUpButton';
 import { AnimatedPanel } from './AnimatedPanel';
@@ -37,6 +41,7 @@ export function EncounterSection({
   const [collapsed, setCollapsed] = useState(false);
   const [showScrollUp, setShowScrollUp] = useState(false);
   const estimate = estimateCollisionProbability(missDistanceM, sigmaM);
+  const overlap = computeEncounterOverlapState(missDistanceM, sigmaM);
 
   const scrollToDetails = () => {
     setShowScrollUp(true);
@@ -70,7 +75,7 @@ export function EncounterSection({
               Meghna-Sat 1 · SL-16 DEB · 1σ, 2σ &amp; 3σ shells
             </p>
             <p className="text-[10.5px] text-[var(--dim)]">
-              Drag to rotate · Right-drag or Shift+drag to pan · Scroll or pinch to zoom
+              Translucent shells overlap invisibly when uncertainty exceeds miss distance (no physical collision) · Drag to rotate · Scroll to zoom
             </p>
           </div>
 
@@ -211,7 +216,17 @@ export function EncounterSection({
                       </span>
                     </p>
                     <p data-testid="hits-readout" className="text-[11px] leading-[1.55] text-[var(--dim)] font-mono-num">
-                      About {estimate.hitsPerTenThousand.toLocaleString()} of 10,000 identical passes end in a collision.
+                      {formatHitsPerTenThousand(estimate.pc)} identical passes end in a collision.
+                    </p>
+                    <p
+                      data-testid="overlap-readout"
+                      className={`text-[10.5px] font-medium leading-[1.5] ${
+                        overlap.uncertaintyExceedsMiss ? 'text-[#ff85a1]' : 'text-[#8ad0ff]'
+                      }`}
+                    >
+                      {overlap.uncertaintyExceedsMiss
+                        ? `Uncertainty > miss distance — invisible shell overlap ${Math.round(overlap.overlapStrength * 100)}% (cores never physically touch).`
+                        : `Uncertainty ≤ miss distance — minimal invisible overlap (${Math.round(overlap.overlapStrength * 100)}%).`}
                     </p>
                   </div>
 

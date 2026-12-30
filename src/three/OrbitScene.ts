@@ -3,6 +3,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   BASE_ORBIT_RADIUS,
   BURN_ORBIT_RADIUS,
+  CONJUNCTION_HOUR,
   CONJUNCTION_POINT,
   DEB_PERIOD_HOURS,
   DEB_TANGENT,
@@ -11,6 +12,8 @@ import {
   CameraMode,
   clampPitch,
   clampZoom,
+  computeEffectiveUncertaintyM,
+  computeEncounterOverlapState,
   computeOrbitPoint,
   estimateCollisionProbability,
 } from '../lib/orbital';
@@ -57,6 +60,8 @@ export interface SceneState {
   debrisSimSpeed?: number;
   visionaryMode?: boolean;
   speedCheckMode?: boolean;
+  debrisSatRadius?: number;
+  debrisAllowImpact?: boolean;
   isPlaying?: boolean;
   sidebarOffsetPx?: number;
 }
@@ -179,8 +184,10 @@ export class OrbitSceneController {
   private fireParticles: THREE.Points;
   private conjunctionWave: THREE.Mesh;
   private conjunctionLine: THREE.Line;
+  private encGroup: THREE.Group;
   private riskGroup: THREE.Group;
   private uncertaintyShells: THREE.Mesh[] = [];
+  private satGhostShell: THREE.Mesh;
   private hitPoints: THREE.Points;
   private debrisSim: DebrisSimAssembly;
   private disposables: Array<{ dispose: () => void }> = [];
@@ -388,15 +395,28 @@ export class OrbitSceneController {
     this.disposables.push(nadirGeo, nadirMat);
 
     // Section 1 dedicated Encounter & Uncertainty scene (offset at x = 36)
-    const encGroup = new THREE.Group();
-    encGroup.position.set(36, 0, 0);
-    this.scene.add(encGroup);
+    this.encGroup = new THREE.Group();
+    this.encGroup.position.set(36, 0, 0);
+    this.encGroup.visible = initialState.sectionIndex === 1;
+    this.scene.add(this.encGroup);
 
     this.encounterSat = createSatelliteModel(maxAniso, 3.2);
-    encGroup.add(this.encounterSat.group);
+    this.encGroup.add(this.encounterSat.group);
+
+    // Translucent uncertainty bubble around Meghna-Sat 1 (enters debris shells invisibly; cores never physically touch)
+    const satShellGeo = new THREE.SphereGeometry(1, 28, 18);
+    const satShellMat = new THREE.MeshBasicMaterial({
+      color: 0x4ca6ff,
+      transparent: true,
+      opacity: 0.14,
+      depthWrite: false,
+    });
+    this.satGhostShell = new THREE.Mesh(satShellGeo, satShellMat);
+    this.encounterSat.group.add(this.satGhostShell);
+    this.disposables.push(satShellGeo, satShellMat);
 
     this.riskGroup = new THREE.Group();
-    encGroup.add(this.riskGroup);
+    this.encGroup.add(this.riskGroup);
     this.encounterDeb = createDebrisModel(maxAniso);
     this.encounterDeb.group.scale.setScalar(2.4);
     this.riskGroup.add(this.encounterDeb.group);
@@ -438,13 +458,13 @@ export class OrbitSceneController {
       depthWrite: false,
     });
     const gridPts = new THREE.Points(gridGeo, gridMat);
-    encGroup.add(gridPts);
+    this.encGroup.add(gridPts);
     this.disposables.push(gridGeo, gridMat);
 
     // Highlighted collision trajectories inside the Monte Carlo cloud
     this.hitPoints = this.createParticlePoints(200, 0xff5e3a, 0.11, glowTex);
     this.hitPoints.frustumCulled = false;
-    encGroup.add(this.hitPoints);
+    this.encGroup.add(this.hitPoints);
 
     // Wire events
     this.bindEvents();
@@ -1149,7 +1169,10 @@ export class OrbitSceneController {
         this.debrisSimSec = Math.min(SIM_TOTAL_DURATION_SEC, this.debrisSimSec + dt * simSpeed);
       }
     } else if (this.state.isPlaying && this.state.satelliteSpeed > 0) {
-      this.simTimeHours = (this.simTimeHours + (dt / 2.4) * this.state.satelliteSpeed) % 26;
+      this.simTimeHours = Math.min(
+        CONJUNCTION_HOUR,
+        this.simTimeHours + (dt / 2.4) * this.state.satelliteSpeed
+      );
     }
 
     if (!this.contextLost) {
@@ -1167,8 +1190,10 @@ export class OrbitSceneController {
     const calm = st.reducedMotion;
     const t = this.simTimeHours;
     const isDebrisSim = st.sectionIndex === 6;
-    const burning = !isDebrisSim && st.burnPreview && t >= st.deadlineHour;
+    const burning = !isDebrisSim && st.burnPreview;
     const satRadius = burning ? BURN_ORBIT_RADIUS : BASE_ORBIT_RADIUS;
+    const debrisSatRadius = st.debrisSatRadius ?? BASE_ORBIT_RADIUS;
+    const debrisAllowImpact = st.debrisAllowImpact ?? true;
 
     // Deep space dark-indigo background matching the global gradient theme
     const targetClear = isDebrisSim ? 0x03030d : 0x040412;
@@ -1182,6 +1207,8 @@ export class OrbitSceneController {
 
     // Toggle isolated Debris Simulation visibility: Earth, Meghna-Sat 1, stars, nebula & debris
     this.debrisSim.group.visible = isDebrisSim;
+    // Only show Data & Analytics encounter & uncertainty model on the Data & Analytics page
+    this.encGroup.visible = st.sectionIndex === 1;
     this.stars.visible = true;
     this.nebulaMesh.visible = true;
     this.solarSystem.group.visible = !isDebrisSim;
@@ -1192,8 +1219,8 @@ export class OrbitSceneController {
     this.conjunctionLine.visible = !isDebrisSim;
     this.earth.markerPulse.visible = !isDebrisSim;
 
-    // Realistic Earth rotation: locked to slow baseline sidereal drift (NEVER spins wildly under parked satellite POV)
-    const earthDrift = isDebrisSim ? 0 : calm ? 0 : t * 0.012 + s * 0.002;
+    // Keep Earth fixed to geographic coordinates so hour 26 sits precisely over 90°E 24°N (no wall-clock drift)
+    const earthDrift = 0;
     const cloudExtra = isDebrisSim || calm ? 0 : s * 0.0045;
     this.earth.earthMesh.rotation.y = earthDrift;
     this.earth.cloudMesh.rotation.y = earthDrift + cloudExtra;
@@ -1204,10 +1231,10 @@ export class OrbitSceneController {
 
     // Meghna-Sat 1 & debris orbital positions (reuses exact same orbit law & models)
     const satPosArr = isDebrisSim
-      ? getSimSatellitePos(this.debrisSimSec)
+      ? getSimSatellitePos(this.debrisSimSec, debrisSatRadius)
       : computeOrbitPoint(t, SAT_TANGENT, SAT_PERIOD_HOURS, satRadius);
     const satNextArr = isDebrisSim
-      ? getSimSatelliteNextPos(this.debrisSimSec)
+      ? getSimSatelliteNextPos(this.debrisSimSec, debrisSatRadius)
       : computeOrbitPoint(t + 0.015, SAT_TANGENT, SAT_PERIOD_HOURS, satRadius);
     const debPosArr = computeOrbitPoint(t, DEB_TANGENT, DEB_PERIOD_HOURS, BASE_ORBIT_RADIUS);
 
@@ -1236,7 +1263,7 @@ export class OrbitSceneController {
       this.nebulaMesh.rotation.set(0, calm ? 0 : s * 0.0014, 0);
     }
 
-    const satCollapsed = isDebrisSim && this.debrisSimSec >= SAT_COLLAPSE_SEC;
+    const satCollapsed = isDebrisSim && debrisAllowImpact && this.debrisSimSec >= SAT_COLLAPSE_SEC;
     this.sat.group.visible = !satCollapsed;
     this.sat.group.position.copy(_vA);
     this.sat.group.up.copy(_vUp);
@@ -1309,7 +1336,8 @@ export class OrbitSceneController {
         this.debrisSimSec,
         calm,
         this.camera.position,
-        Boolean(st.visionaryMode)
+        Boolean(st.visionaryMode),
+        debrisAllowImpact
       );
     }
 
@@ -1338,27 +1366,64 @@ export class OrbitSceneController {
     // Update Encounter & Uncertainty shells scene only when Data & Analytics view is active
     if (st.sectionIndex === 1) {
       const effMiss = st.missDistanceM + (st.burnPreview ? 650 : 0);
-      const effSigma = st.sigmaM * (t < st.radarHour ? 1 : 0.6);
-      // Animate Meghna-Sat 1 and debris+uncertainty shells directly along their intersecting orbital tracks
-      const satA = calm ? -0.18 : Math.sin(s * 0.36) * 0.36 - 0.18;
-      const debA = calm ? 0.12 : Math.sin(s * 0.36 + 0.55) * 0.42 + 0.12;
+      const effSigma = computeEffectiveUncertaintyM(st.sigmaM, t, st.radarHour);
+      const overlap = computeEncounterOverlapState(effMiss, effSigma);
+
+      // Move Meghna-Sat 1 and debris along smooth crossing paths while keeping solid cores safely separated
+      const phase = calm ? 0 : Math.sin(s * 0.42) * 0.55;
+      const halfGap = overlap.targetCenterGap * 0.5;
       this.encounterSat.group.position.set(
-        Math.sin(satA) * 3.8,
-        Math.sin(satA * 0.65) * 0.38,
-        -Math.cos(satA) * 1.65 + 1.65
+        -halfGap,
+        Math.sin(phase * 0.85) * 0.42,
+        Math.sin(phase) * 0.95
       );
       _vRiskTarget.set(
-        Math.sin(debA) * 3.1 + 0.5 + (effMiss - 420) / 900,
-        -Math.sin(debA * 1.15) * 0.95 + 0.25,
-        Math.sin(debA * 0.7) * 2.1
+        halfGap,
+        -Math.sin(phase * 0.85) * 0.42,
+        -Math.sin(phase) * 0.95
       );
+
+      // Hard physical-clearance clamp so solid satellite and solid debris NEVER physically touch or clip
+      _vTmp.subVectors(_vRiskTarget, this.encounterSat.group.position);
+      const curDist = _vTmp.length();
+      if (curDist < overlap.minPhysicalSeparation) {
+        if (curDist > 1e-4) _vTmp.multiplyScalar(overlap.minPhysicalSeparation / curDist);
+        else _vTmp.set(overlap.minPhysicalSeparation, 0, 0);
+        _vRiskTarget.copy(this.encounterSat.group.position).add(_vTmp);
+      }
+
       this.riskGroup.position.lerp(_vRiskTarget, calm ? 1 : Math.min(1, dt * 8));
+      // Enforce same physical separation on the lerped position each frame
+      _vTmp.subVectors(this.riskGroup.position, this.encounterSat.group.position);
+      const liveDist = _vTmp.length();
+      if (liveDist < overlap.minPhysicalSeparation) {
+        if (liveDist > 1e-4) _vTmp.multiplyScalar(overlap.minPhysicalSeparation / liveDist);
+        else _vTmp.set(overlap.minPhysicalSeparation, 0, 0);
+        this.riskGroup.position.copy(this.encounterSat.group.position).add(_vTmp);
+      }
+
+      // Scale translucent shells so higher uncertainty > miss causes deeper invisible overlap without physical contact
+      const pulse = calm ? 1 : 0.96 + Math.sin(s * 2.4) * (0.02 + overlap.overlapStrength * 0.05);
+      // satGhostShell is a child of encounterSat (scale 3.2), so divide by 3.2 for exact world-unit radius
+      this.satGhostShell.scale.setScalar((overlap.satShellRadius / 3.2) * pulse);
+      const satShellMat = this.satGhostShell.material as THREE.MeshBasicMaterial;
+      satShellMat.opacity = 0.08 + overlap.overlapStrength * 0.22;
+      satShellMat.color.setHex(overlap.uncertaintyExceedsMiss ? 0x7b7dff : 0x4ca6ff);
+
       const hitKey = `${effMiss.toFixed(0)}:${effSigma.toFixed(0)}:${calm ? 1 : 0}`;
       if (hitKey !== this.lastHitKey) {
         this.lastHitKey = hitKey;
         for (const shell of this.uncertaintyShells) {
           const mul = shell.userData.sigmaMul as number;
-          shell.scale.setScalar(Math.max(0.08, (effSigma * mul) / 760));
+          shell.scale.setScalar(Math.max(0.18, overlap.debrisShellRadius * mul));
+          const sMat = shell.material as THREE.MeshBasicMaterial;
+          if (mul === 1) {
+            sMat.opacity = 0.14 + overlap.overlapStrength * 0.24;
+            sMat.color.setHex(overlap.uncertaintyExceedsMiss ? 0xff3d81 : 0xf2805c);
+          } else {
+            sMat.opacity = (0.08 + overlap.overlapStrength * 0.1) / mul;
+            sMat.color.setHex(overlap.uncertaintyExceedsMiss ? 0xd946ef : 0xf2805c);
+          }
         }
       }
       if (!calm) {
@@ -1391,7 +1456,7 @@ export class OrbitSceneController {
 
     if (st.sectionIndex === 1) {
       // Data & Analytics large free view: full drag-rotate, pan, and zoom around encounter corridor
-      const midX = 36 + _vRiskTarget.x * 0.32 + this.encPanX;
+      const midX = 36 + this.encPanX;
       const midY = 0.08 + this.encPanY;
       _vDesiredLook.set(midX, midY, 0);
       const baseDist = 6.2 * aspectScale * this.encZoom;
@@ -1506,7 +1571,7 @@ export class OrbitSceneController {
     }
 
     this.camera.up.copy(this.currentUp);
-    if (isDebrisSim && !calm) {
+    if (isDebrisSim && !calm && debrisAllowImpact) {
       const hitAge = this.debrisSimSec - SAT_COLLAPSE_SEC;
       if (hitAge >= 0 && hitAge < 0.85) {
         const mag = Math.pow(1 - hitAge / 0.85, 2.0) * 0.09;

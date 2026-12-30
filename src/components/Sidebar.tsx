@@ -7,6 +7,7 @@ import {
   LayoutGrid,
   Radar,
   Satellite,
+  ShieldAlert,
   Users,
 } from 'lucide-react';
 import { NavTarget, routeToHash } from '../lib/orbital';
@@ -23,15 +24,14 @@ interface NavItem {
   icon: typeof LayoutGrid;
 }
 
-// Exact requested navigation order:
-// 1. Live Tracking, 2. Satellites, 3. Debris Simulation,
-// 4. Data & Analytics, 5. Dashboard, 6. Team (renamed from Homepage)
+// Navigation order including restored Alerts page
 const NAV_ITEMS: NavItem[] = [
   { id: 'tracking', label: 'Live Tracking', icon: Radar },
   { id: 'satellites', label: 'Satellites', icon: Satellite },
   { id: 'debris-sim', label: 'Debris Simulation', icon: Flame },
   { id: 'analytics', label: 'Data & Analytics', icon: BarChart3 },
   { id: 'dashboard', label: 'Dashboard', icon: LayoutGrid },
+  { id: 'alerts', label: 'Alerts', icon: ShieldAlert },
   { id: 'homepage', label: 'Team', icon: Users },
 ];
 

@@ -297,7 +297,13 @@ interface DebrisRuntime {
 
 export interface DebrisSimAssembly {
   group: THREE.Group;
-  update: (simSec: number, calm: boolean, camPos: THREE.Vector3, visionaryMode?: boolean) => void;
+  update: (
+    simSec: number,
+    calm: boolean,
+    camPos: THREE.Vector3,
+    visionaryMode?: boolean,
+    allowSatImpact?: boolean
+  ) => void;
   dispose: () => void;
 }
 
@@ -690,7 +696,8 @@ export function createDebrisSimAssembly(
     simSec: number,
     calm: boolean,
     camPos: THREE.Vector3,
-    visionaryMode = false
+    visionaryMode = false,
+    allowSatImpact = true
   ) => {
     const t = Math.max(0, simSec);
 
@@ -753,9 +760,9 @@ export function createDebrisSimAssembly(
       }
     }
 
-    // Satellite collapse & explosion animation for t >= SAT_COLLAPSE_SEC
+    // Satellite collapse & explosion animation for t >= SAT_COLLAPSE_SEC (only when impact is enabled)
     const age = t - SAT_COLLAPSE_SEC;
-    if (age < 0) {
+    if (!allowSatImpact || age < 0) {
       blastGroup.visible = false;
       return;
     }

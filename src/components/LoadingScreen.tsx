@@ -442,7 +442,7 @@ export function LoadingScreen({ visible, progress, ready, onEnter }: LoadingScre
               Move, wait, or stay?
             </h1>
             <p className="mt-4 text-sm sm:text-base leading-[1.7] text-[#cabce0]">
-              A space rock fragment is predicted to pass 420 m from Meghna-Sat 1 in 26 hours. Scrub through the night and inspect the realistic 3D Earth or rotate freely around the satellite.
+              A dead rocket fragment is predicted to pass 420 m from Meghna-Sat 1 in 26 hours. Scrub through the night and inspect the realistic 3D Earth or rotate freely around the satellite.
             </p>
 
             <div className="mt-6 pt-5 border-t border-[rgba(122,0,184,0.3)] text-xs sm:text-sm leading-[1.75] text-[#cabce0]">
@@ -456,7 +456,7 @@ export function LoadingScreen({ visible, progress, ready, onEnter }: LoadingScre
                 <span>
                   {ready || settled
                     ? 'Descent stabilized · Scene ready'
-                    : 'Entering orbit · Loading 3D Earth & meteoroids…'}
+                    : 'Entering orbit · Loading 3D Earth & debris…'}
                 </span>
                 <span data-testid="loader-progress-pct" className="font-mono-num font-semibold text-white">
                   {Math.round(pct)}%
